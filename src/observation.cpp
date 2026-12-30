@@ -340,11 +340,33 @@ std::string EvidenceView::canonical() const {
     return writer.take();
 }
 
-ObservationAcceptance ObservationStore::accept(const Observation& observation) {
+namespace {
+
+[[nodiscard]] bool is_history_only(const Observation& observation) {
+    return observation.stale() || observation.source() == ObservationSource::Replay;
+}
+
+// The total order of the fold: generation, authority generation, observation
+// instant, identity. What comes later in it is newer evidence.
+[[nodiscard]] bool folds_before(const Observation& lhs, const Observation& rhs) {
+    if (lhs.generation() != rhs.generation()) {
+        return lhs.generation() < rhs.generation();
+    }
+    if (lhs.authority().generation() != rhs.authority().generation()) {
+        return lhs.authority().generation() < rhs.authority().generation();
+    }
+    if (lhs.observed_at() != rhs.observed_at()) {
+        return lhs.observed_at() < rhs.observed_at();
+    }
+    return lhs < rhs;
+}
+
+}  // namespace
+
+ObservationAcceptance ObservationStore::check(const Observation& observation) const {
     ObservationAcceptance result;
     result.id = observation.id();
     result.digest = observation.digest();
-
     if (observation.id().is_zero()) {
         result.reason = "observation identity is zero";
         return result;
@@ -357,25 +379,43 @@ ObservationAcceptance ObservationStore::accept(const Observation& observation) {
         result.reason = "observation key is not valid UTF-8";
         return result;
     }
-
-    DomainState& state = observations_[observation.domain()];
-    const auto seen = state.seen.find(observation.id());
-    if (seen != state.seen.end()) {
-        if (seen->second == result.digest) {
-            result.accepted = true;
+    const auto state = observations_.find(observation.domain());
+    if (state != observations_.end()) {
+        const auto seen = state->second.seen.find(observation.id());
+        if (seen != state->second.seen.end()) {
+            if (seen->second != result.digest) {
+                result.reason = "observation identity already accepted with different content";
+                return result;
+            }
             result.replayed = true;
-            return result;
         }
-        result.reason = "observation identity already accepted with different content";
+    }
+    result.accepted = true;
+    return result;
+}
+
+ObservationAcceptance ObservationStore::accept(const Observation& observation) {
+    ObservationAcceptance result = check(observation);
+    if (!result.accepted) {
+        return result;
+    }
+    DomainState& state = observations_[observation.domain()];
+    if (result.replayed) {
+        if (state.fenced && !is_history_only(observation)) {
+            const auto reading = state.view.find(observation.key());
+            if (state.view.authority() == observation.authority() && reading.has_value() &&
+                *reading == observation.reading()) {
+                state.fenced = false;
+                rebuild_view(observation.domain());
+            }
+        }
         return result;
     }
 
     state.observations.push_back(observation);
     state.seen.emplace(observation.id(), result.digest);
     ++total_;
-    result.accepted = true;
-
-    if (!observation.stale() && observation.source() != ObservationSource::Replay) {
+    if (!is_history_only(observation)) {
         // Fresh evidence for this domain is what ends a fence. fence_all()
         // documents "no view is current afterwards until fresh evidence is
         // presented", so presenting it must re-establish the view for exactly
@@ -384,10 +424,17 @@ ObservationAcceptance ObservationStore::accept(const Observation& observation) {
     }
 
     if (maxPerDomain_ != 0 && state.observations.size() > maxPerDomain_) {
-        // Bounded store: drop the oldest non-authoritative copy. The durable
-        // journal keeps the full history; this store exists to answer "what is
-        // current now".
-        state.observations.erase(state.observations.begin());
+        // Bounded store: drop what the view needs least. Evidence that never
+        // reaches the view goes first, then the oldest in the order of the fold,
+        // which is not the order of arrival. The durable journal keeps the full
+        // history; this store exists to answer "what is current now".
+        state.observations.erase(std::min_element(state.observations.begin(), state.observations.end(),
+                                                  [](const Observation& lhs, const Observation& rhs) {
+                                                      if (is_history_only(lhs) != is_history_only(rhs)) {
+                                                          return is_history_only(lhs);
+                                                      }
+                                                      return folds_before(lhs, rhs);
+                                                  }));
     }
 
     rebuild_view(observation.domain());
@@ -407,7 +454,7 @@ void ObservationStore::rebuild_view(Domain domain) {
     std::vector<const Observation*> candidates;
     candidates.reserve(state.observations.size());
     for (const Observation& candidate : state.observations) {
-        if (candidate.stale() || candidate.source() == ObservationSource::Replay) {
+        if (is_history_only(candidate)) {
             continue;
         }
         candidates.push_back(&candidate);
@@ -415,18 +462,8 @@ void ObservationStore::rebuild_view(Domain domain) {
 
     EvidenceView view;
     if (!candidates.empty()) {
-        std::sort(candidates.begin(), candidates.end(), [](const Observation* lhs, const Observation* rhs) {
-            if (lhs->generation() != rhs->generation()) {
-                return lhs->generation() < rhs->generation();
-            }
-            if (lhs->authority().generation() != rhs->authority().generation()) {
-                return lhs->authority().generation() < rhs->authority().generation();
-            }
-            if (lhs->observed_at() != rhs->observed_at()) {
-                return lhs->observed_at() < rhs->observed_at();
-            }
-            return *lhs < *rhs;
-        });
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const Observation* lhs, const Observation* rhs) { return folds_before(*lhs, *rhs); });
 
         const Observation& newest = *candidates.back();
         view.authority_ = newest.authority();

@@ -128,8 +128,13 @@ void remove_if_present(const std::string& path) {
     RC_REQUIRE_MSG(buildSeparator != std::string::npos,
                    "the test binary does not live in a build directory: " + testsDirectory);
     const char separator = self[lastSeparator];
+#if defined(_WIN32)
+    const std::string name = "coordinator_child.exe";
+#else
+    const std::string name = "coordinator_child";
+#endif
     const std::string candidate =
-        testsDirectory.substr(0, buildSeparator) + separator + "tools" + separator + "coordinator_child.exe";
+        testsDirectory.substr(0, buildSeparator) + separator + "tools" + separator + name;
     RC_REQUIRE_MSG(fileio::exists(candidate), "the real child process was not built: " + candidate);
     return candidate;
 }

@@ -30,10 +30,13 @@ public:
     [[nodiscard]] const std::vector<TestCase>& cases() const noexcept { return cases_; }
     void set_filter(std::string filter) { filter_ = std::move(filter); }
     [[nodiscard]] const std::string& filter() const noexcept { return filter_; }
+    void set_only(std::string only) { only_ = std::move(only); }
+    [[nodiscard]] const std::string& only() const noexcept { return only_; }
 
 private:
     std::vector<TestCase> cases_;
     std::string filter_;
+    std::string only_;
 };
 
 struct Registrar {

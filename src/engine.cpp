@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <optional>
 #include <set>
 #include <thread>
+#include <tuple>
 
 #include "codec.hpp"
 #include "engine_internal.hpp"
@@ -14,16 +16,13 @@
 namespace recovery {
 namespace {
 
-constexpr const char* kReasonOperator = "operator";
-constexpr const char* kReasonCompensation = "compensation";
-constexpr const char* kReasonStaleEvidence = "bound evidence is no longer current for the plan";
 constexpr const char* kReasonStaleAuthority = "bound authority changed after the plan was accepted";
 constexpr const char* kReasonDeadline = "the step deadline expired before the effect was verified";
-constexpr const char* kReasonAmbiguous =
-    "an attempt was in flight when the previous coordinator incarnation ended; it is not reissued";
 constexpr const char* kReasonPointOfNoReturn = "a point of no return was passed; the plan cannot be reversed";
 constexpr const char* kReasonSuperseded = "the plan was superseded by a newer revision";
-constexpr const char* kReasonCancelled = "an operator cancelled the execution";
+constexpr const char* kReasonUnverifiable = "the outcome of a request could not be verified; ask the adjacent authority";
+constexpr const char* kReasonNotCompensable =
+    "a verified step cannot be compensated because a step it depends on was not compensated";
 
 [[nodiscard]] bool is_running_lifecycle(Lifecycle value) {
     switch (value) {
@@ -244,6 +243,7 @@ public:
     [[nodiscard]] Result<bool> op_start_execution(ExecState state);
     [[nodiscard]] Result<bool> op_accept_authority(Domain domain, const AuthorityRef& reference, TimePoint at);
     [[nodiscard]] Result<bool> op_retire_authority(Domain domain, std::string_view reason, TimePoint at);
+    // True when the observation is new, false when it was known already.
     [[nodiscard]] Result<bool> op_accept_observation(const Observation& observation);
     [[nodiscard]] Result<bool> op_commit_attempt(const Attempt& attempt, RecordKind kind);
     [[nodiscard]] Result<bool> op_update_attempt(const Attempt& attempt, RecordKind kind);
@@ -304,15 +304,19 @@ Result<bool> StateApplier::op_publish_plan(Plan plan) {
 }
 
 Result<bool> StateApplier::op_supersede_plan(const PlanId& plan, std::string_view reason) {
-    json::Object object;
-    object["plan"] = codec::encode(plan);
-    object["reason"] = json::Value{std::string{reason}};
-    auto written = emit(RecordKind::PlanSuperseded, json::encode(json::Value{std::move(object)}));
-    if (!written.has_value()) {
-        return written.error();
+    const auto it = impl_->plans.find(plan);
+    // A draft is not in the durable log, and a record about a plan the log does
+    // not know makes every later replay refuse the log.
+    if (it == impl_->plans.end() || it->second.status() != PlanStatus::Draft) {
+        json::Object object;
+        object["plan"] = codec::encode(plan);
+        object["reason"] = json::Value{std::string{reason}};
+        auto written = emit(RecordKind::PlanSuperseded, json::encode(json::Value{std::move(object)}));
+        if (!written.has_value()) {
+            return written.error();
+        }
     }
     impl_->supersededPlans.insert(plan);
-    const auto it = impl_->plans.find(plan);
     if (it != impl_->plans.end()) {
         it->second.set_status(PlanStatus::Superseded);
     }
@@ -395,20 +399,22 @@ Result<bool> StateApplier::op_accept_observation(const Observation& observation)
     if (observation.id().is_zero()) {
         return errors::invalid_argument("evidence.identity", "observation identity is zero");
     }
+    const auto expected = impl_->evidence.check(observation);
+    if (!expected.accepted) {
+        return errors::precondition_failed("evidence.refused", expected.reason);
+    }
+    if (!expected.replayed) {
+        json::Object object;
+        object["observation"] = codec::observation_to_json(observation);
+        auto written = emit(RecordKind::EvidenceAccepted, json::encode(json::Value{std::move(object)}));
+        if (!written.has_value()) {
+            return written.error();
+        }
+    }
+    // The store holds the observation only once it is durable. Presenting known
+    // evidence again adds nothing, but it can lift the fence of a restart.
     const auto acceptance = impl_->evidence.accept(observation);
-    if (!acceptance.accepted) {
-        return errors::precondition_failed("evidence.refused", acceptance.reason);
-    }
-    if (acceptance.replayed) {
-        return true;
-    }
-    json::Object object;
-    object["observation"] = codec::observation_to_json(observation);
-    auto written = emit(RecordKind::EvidenceAccepted, json::encode(json::Value{std::move(object)}));
-    if (!written.has_value()) {
-        return written.error();
-    }
-    return true;
+    return !acceptance.replayed;
 }
 
 Result<bool> StateApplier::op_commit_attempt(const Attempt& attempt, RecordKind kind) {
@@ -417,8 +423,8 @@ Result<bool> StateApplier::op_commit_attempt(const Attempt& attempt, RecordKind 
         return written.error();
     }
     impl_->attempts[attempt.id()] = attempt;
-    impl_->attemptIndex[attempt.execution()][std::make_pair(attempt.step(), attempt.attempt_number())] =
-        attempt.id();
+    impl_->attemptIndex[attempt.execution()]
+                       [std::make_tuple(attempt.step(), attempt.kind(), attempt.attempt_number())] = attempt.id();
     impl_->dispatchOrder.push_back(attempt.id());
     const auto execution = impl_->executions.find(attempt.execution());
     if (execution != impl_->executions.end()) {
@@ -450,9 +456,10 @@ Result<bool> StateApplier::op_update_attempt(const Attempt& attempt, RecordKind 
 Result<bool> StateApplier::op_step_state(ExecState& state, const StepId& step, StepState next, TimePoint at) {
     StepRuntime& runtime = state.steps[step];
     const StepState previous = runtime.state;
+    const bool compensated = runtime.compensated || next == StepState::Compensated;
     json::Object object;
     object["attempts"] = json::Value{static_cast<unsigned long long>(runtime.attempts)};
-    object["compensated"] = json::Value{runtime.compensated};
+    object["compensated"] = json::Value{compensated};
     object["compensation_attempts"] = json::Value{static_cast<unsigned long long>(runtime.compensationAttempts)};
     object["execution"] = codec::encode(state.id);
     object["previous"] = json::Value{std::string{to_string(previous)}};
@@ -463,6 +470,7 @@ Result<bool> StateApplier::op_step_state(ExecState& state, const StepId& step, S
         return written.error();
     }
     runtime.state = next;
+    runtime.compensated = compensated;
     state.updatedAt = at;
     return true;
 }
@@ -590,6 +598,7 @@ namespace {
             if (impl.plans.find(plan->id()) != impl.plans.end()) {
                 return false;
             }
+            plan->set_status(PlanStatus::Published);
             impl.plans[plan->id()] = std::move(plan.value());
             ++report.plans_restored;
             return true;
@@ -669,6 +678,10 @@ namespace {
             auto at = codec::decode_time(*updatedAt.value());
             if (!parsedLifecycle.has_value() || !at.has_value()) {
                 return false;
+            }
+            if (*parsedLifecycle == Lifecycle::Compensating &&
+                execution.value()->lifecycle != Lifecycle::Compensating) {
+                ++execution.value()->compensationRounds;
             }
             execution.value()->lifecycle = *parsedLifecycle;
             execution.value()->reason = reason.value();
@@ -805,16 +818,16 @@ namespace {
             const bool firstObservation = impl.attempts.find(attempt->id()) == impl.attempts.end();
             if (firstObservation) {
                 ++report.attempts_restored;
-                if (attempt->kind() == AttemptKind::Compensation) {
-                    ++runtime->second.compensationAttempts;
-                }
                 impl.dispatchOrder.push_back(attempt->id());
             }
-            if (attempt->ambiguous()) {
-                ++report.ambiguous_attempts;
+            runtime->second.trailing = attempt->id();
+            if (attempt->status() == AttemptStatus::EffectPresent && attempt->kind() == AttemptKind::Forward &&
+                attempt->binding().point_of_no_return) {
+                execution->second.pointOfNoReturn = true;
             }
             impl.attempts[attempt->id()] = *attempt;
-            impl.attemptIndex[attempt->execution()][std::make_pair(attempt->step(), attempt->attempt_number())] =
+            impl.attemptIndex[attempt->execution()]
+                             [std::make_tuple(attempt->step(), attempt->kind(), attempt->attempt_number())] =
                 attempt->id();
             execution->second.lastAttempt[attempt->step()] = attempt->id();
             if (attempt->status() == AttemptStatus::Dispatched) {
@@ -857,6 +870,7 @@ namespace {
             runtime->second.attempts = static_cast<std::uint32_t>(attempts.value());
             runtime->second.compensationAttempts = static_cast<std::uint32_t>(compensationAttempts.value());
             runtime->second.compensated = compensated.value();
+            runtime->second.trailing.reset();
             return true;
         }
         case RecordKind::CounterChanged:
@@ -878,47 +892,173 @@ namespace {
 // The coordinator writes an attempt's outcome and the state of the step it
 // belongs to as two records. A process that dies between them leaves a step that
 // is behind its own attempt: the attempt is durably effect_present and verified
-// while the step still says dispatched. Trusting the stored step state would
-// leave the recovery stalled forever on work that is already proven done, and no
-// later stage of a tick would ever revisit it, so on replay the step is derived
-// from its attempts and the further advanced of the two wins.
-//
-// The derivation is a pure function of durable records, so every incarnation
-// derives the same state, and a StepStateChanged record that arrives later in
-// the stream still overrides it because replay applies records in order.
-[[nodiscard]] StepState derive_step_state(StepState stored, const std::vector<const Attempt*>& attempts,
-                                          bool compensating) {
-    StepState best = stored;
-    const auto advance = [&best](StepState candidate) {
-        if (static_cast<std::uint8_t>(candidate) > static_cast<std::uint8_t>(best)) {
-            best = candidate;
-        }
-    };
+// while the step still says dispatched. Replay therefore takes the step where the
+// running coordinator would have taken it next, by the same rule, and only when
+// the attempt record really is the later of the two. An older attempt says
+// nothing about a step that has moved on since.
 
-    for (const Attempt* attempt : attempts) {
-        switch (attempt->status()) {
+// The state a step takes once its attempt has the recorded outcome, or nullopt
+// when that outcome leaves the step where it is.
+[[nodiscard]] std::optional<StepState> step_state_after(const Attempt& attempt, const StepSpec& spec,
+                                                        const StepRuntime& runtime, std::uint32_t maxAttempts) {
+    if (attempt.kind() == AttemptKind::Compensation) {
+        switch (attempt.status()) {
             case AttemptStatus::EffectPresent:
-                if (attempt->effect_status() == EffectStatus::Verified) {
-                    advance(compensating ? StepState::Compensated : StepState::Verified);
-                }
-                break;
+                return StepState::Compensated;
             case AttemptStatus::Refused:
-                advance(StepState::Refused);
-                break;
             case AttemptStatus::Failed:
+                // Definitely not undone. While the budget remains the step waits
+                // for another compensation attempt, unless the plan says that a
+                // failed compensation must be surfaced at once.
+                if (!spec.compensation_required && runtime.compensationAttempts < maxAttempts) {
+                    return StepState::Verified;
+                }
+                return StepState::Uncompensable;
             case AttemptStatus::Unverifiable:
-                advance(StepState::Failed);
-                break;
+                return StepState::Uncompensable;
             case AttemptStatus::Dispatched:
-                advance(attempt->has_acknowledgement() ? StepState::Acknowledged : StepState::Dispatched);
-                break;
             case AttemptStatus::Pending:
             case AttemptStatus::Superseded:
-                break;
+                return std::nullopt;
         }
+        return std::nullopt;
     }
-    return best;
+    switch (attempt.status()) {
+        case AttemptStatus::EffectPresent:
+            return StepState::Verified;
+        case AttemptStatus::Refused:
+        case AttemptStatus::Failed:
+            if (runtime.attempts >= maxAttempts) {
+                return attempt.status() == AttemptStatus::Refused ? StepState::Refused : StepState::Failed;
+            }
+            if (runtime.state == StepState::Dispatched || runtime.state == StepState::Acknowledged) {
+                // A definite "no effect" answer spends one attempt. While the
+                // budget remains the step returns to a dispatchable state so
+                // that a later tick issues a new attempt, with a new attempt
+                // number and therefore a new idempotency key. The key of the
+                // spent attempt is never reused.
+                return StepState::Ready;
+            }
+            break;
+        case AttemptStatus::Unverifiable:
+            // An unverifiable outcome is uncertain, not a definite absence of an
+            // effect, so the coordinator must not reissue it on its own
+            // initiative. It becomes a failure only once the attempt budget is
+            // spent.
+            if (runtime.attempts >= maxAttempts) {
+                return StepState::Failed;
+            }
+            break;
+        case AttemptStatus::Dispatched:
+        case AttemptStatus::Pending:
+        case AttemptStatus::Superseded:
+            break;
+    }
+    if (attempt.has_acknowledgement() && runtime.state == StepState::Dispatched) {
+        return StepState::Acknowledged;
+    }
+    return std::nullopt;
 }
+
+namespace {
+
+// Takes the one state mutex for a public entry point. Adapters run while the
+// mutex is held, so a call that arrives on the thread that runs an adapter gets
+// a lock that owns nothing, and the entry point refuses it.
+[[nodiscard]] std::unique_lock<std::mutex> enter(const Engine::Impl& impl) {
+    std::unique_lock<std::mutex> guard(impl.state, std::defer_lock);
+    if (impl.adapterThread.load() != std::this_thread::get_id()) {
+        guard.lock();
+    }
+    return guard;
+}
+
+[[nodiscard]] bool inside_adapter(const Engine::Impl& impl) {
+    return impl.adapterThread.load() == std::this_thread::get_id();
+}
+
+// Drops everything that was derived from the durable records.
+void forget_state(Engine::Impl& impl) {
+    impl.epoch = Epoch{};
+    impl.incarnationName.clear();
+    impl.sequence = 0;
+    impl.ids = IdAllocator{};
+    impl.evidence.clear();
+    impl.ledger.clear();
+    impl.plans.clear();
+    impl.supersededPlans.clear();
+    impl.executions.clear();
+    impl.attempts.clear();
+    impl.attemptIndex.clear();
+    impl.dispatchOrder.clear();
+}
+
+// Identities come from a counter that starts anew with every incarnation, so an
+// identity that durable state already uses is passed over.
+template <typename Taken>
+[[nodiscard]] std::optional<Id> allocate_unused(Engine::Impl& impl, IdKind kind, const Taken& taken) {
+    std::optional<Id> id = impl.ids.allocate(kind);
+    while (id.has_value() && taken(*id)) {
+        id = impl.ids.allocate(kind);
+    }
+    return id;
+}
+
+// The latest attempt of one step in one direction.
+[[nodiscard]] Attempt* latest_attempt(Engine::Impl& impl, const ExecutionId& execution, const StepId& step,
+                                      AttemptKind kind) {
+    Attempt* latest = nullptr;
+    const auto index = impl.attemptIndex.find(execution);
+    if (index == impl.attemptIndex.end()) {
+        return nullptr;
+    }
+    for (auto it = index->second.lower_bound(std::make_tuple(step, kind, std::uint32_t{0}));
+         it != index->second.end() && std::get<0>(it->first) == step && std::get<1>(it->first) == kind; ++it) {
+        const auto attempt = impl.attempts.find(it->second);
+        latest = attempt == impl.attempts.end() ? latest : &attempt->second;
+    }
+    return latest;
+}
+
+// Brings one replayed step up to its own attempts.
+void repair_step(Engine::Impl& impl, const Plan& plan, const ExecState& state, const StepId& step,
+                 StepRuntime& runtime, RecoveryReport& report) {
+    const StepSpec* spec = plan.find_step(step);
+    if (spec == nullptr) {
+        return;
+    }
+    if (runtime.trailing.has_value()) {
+        // The process died after the attempt record and before the step record
+        // that follows it. An attempt that is only committed was never sent: the
+        // step stays where it was and is dispatched under the same key.
+        const auto attempt = impl.attempts.find(*runtime.trailing);
+        const auto next = attempt == impl.attempts.end()
+                              ? std::nullopt
+                              : step_state_after(attempt->second, *spec, runtime, impl.options.max_attempts_per_step);
+        if (next.has_value() && *next != runtime.state) {
+            runtime.state = *next;
+            runtime.compensated = runtime.compensated || *next == StepState::Compensated;
+            ++report.steps_repaired;
+        }
+        runtime.trailing.reset();
+        return;
+    }
+    // The step record of a dispatch is written before the adapter is called and
+    // the outcome afterwards. An attempt that is still only committed behind such
+    // a step may have reached the authority.
+    const bool forward = runtime.state == StepState::Dispatched;
+    if (!forward && runtime.state != StepState::Compensating) {
+        return;
+    }
+    Attempt* attempt =
+        latest_attempt(impl, state.id, step, forward ? AttemptKind::Forward : AttemptKind::Compensation);
+    if (attempt != nullptr && attempt->status() == AttemptStatus::Pending) {
+        AttemptMutation::assign_status(*attempt, AttemptStatus::Dispatched, true,
+                                       "the previous coordinator incarnation ended while the request was in flight");
+    }
+}
+
+}  // namespace
 
 Engine::Engine(DurableLog& log, AdjacentAuthorityPort& port, Clock& clock, Options options)
     : impl_(std::make_unique<Impl>()) {
@@ -934,8 +1074,8 @@ Engine::~Engine() {
 }
 
 Result<RecoveryReport> Engine::open(Epoch requestedEpoch, std::string incarnation) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (impl_->opened) {
@@ -951,6 +1091,17 @@ Result<RecoveryReport> Engine::open(Epoch requestedEpoch, std::string incarnatio
         return errors::invalid_argument("engine.incarnation", "the incarnation name must not be empty");
     }
 
+    // An open that is refused leaves nothing behind: neither what this call has
+    // replayed so far nor what an earlier incarnation of this object held.
+    struct Undo {
+        Impl* impl{nullptr};
+        ~Undo() {
+            if (impl != nullptr) {
+                forget_state(*impl);
+            }
+        }
+    } undo{impl_.get()};
+    forget_state(*impl_);
     RecoveryReport report;
     report.claimed_epoch = requestedEpoch;
     report.incarnation = incarnation;
@@ -980,26 +1131,26 @@ Result<RecoveryReport> Engine::open(Epoch requestedEpoch, std::string incarnatio
     // own durably proven attempt, which no later stage of a tick would ever
     // revisit.
     for (auto& [executionId, state] : impl_->executions) {
-        const bool compensating = state.lifecycle == Lifecycle::Compensating;
+        (void)executionId;
+        const auto plan = impl_->plans.find(state.plan);
+        if (plan == impl_->plans.end()) {
+            continue;
+        }
         for (auto& [stepId, runtime] : state.steps) {
-            std::vector<const Attempt*> attempts;
-            const auto index = impl_->attemptIndex.find(executionId);
-            if (index != impl_->attemptIndex.end()) {
-                for (const auto& [key, attemptId] : index->second) {
-                    if (!(key.first == stepId)) {
-                        continue;
-                    }
-                    const auto attempt = impl_->attempts.find(attemptId);
-                    if (attempt != impl_->attempts.end()) {
-                        attempts.push_back(&attempt->second);
-                    }
-                }
-            }
-            const StepState derived = derive_step_state(runtime.state, attempts, compensating);
-            if (derived != runtime.state) {
-                runtime.state = derived;
-                ++report.steps_repaired;
-            }
+            repair_step(*impl_, plan->second, state, stepId, runtime, report);
+        }
+    }
+    // Whatever is still in flight was in flight when the previous incarnation
+    // ended.
+    for (const auto& [attemptId, attempt] : impl_->attempts) {
+        (void)attemptId;
+        if (attempt.status() != AttemptStatus::Dispatched) {
+            continue;
+        }
+        ++report.ambiguous_attempts;
+        const auto execution = impl_->executions.find(attempt.execution());
+        if (execution != impl_->executions.end()) {
+            execution->second.inFlight.insert(attempt.step());
         }
     }
 
@@ -1031,10 +1182,19 @@ Result<RecoveryReport> Engine::open(Epoch requestedEpoch, std::string incarnatio
     impl_->evidence.fence_all();
     report.evidence_fenced = true;
     impl_->opened = true;
+    impl_->shutdown = false;
+    undo.impl = nullptr;
+    guard.unlock();
+    if (impl_->options.worker_enabled) {
+        start_worker();
+    }
     return report;
 }
 
 void Engine::shutdown() {
+    if (inside_adapter(*impl_)) {
+        return;
+    }
     stop_worker();
     std::lock_guard<std::mutex> guard(impl_->state);
     impl_->shutdown = true;
@@ -1042,69 +1202,87 @@ void Engine::shutdown() {
 }
 
 void Engine::start_worker() {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->workerStarted) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock() || impl_->workerStarted) {
         return;
     }
     impl_->workerStop = false;
-    impl_->workerStarted = true;
     impl_->worker = std::thread([this] {
+        // The interval is waited out on the condition variable, so that a stop
+        // never has to wait for it.
+        constexpr std::uint64_t kLongestWait = 1ull << 62;
+        const auto interval = std::chrono::milliseconds(1) +
+                              std::chrono::nanoseconds(static_cast<std::int64_t>(
+                                  std::min(impl_->options.worker_interval.nanos(), kLongestWait)));
+        std::chrono::nanoseconds pause = std::chrono::milliseconds(1);
         while (true) {
             {
                 std::unique_lock<std::mutex> inner(impl_->state);
-                impl_->workerSignal.wait_for(inner, std::chrono::milliseconds(1),
-                                             [this] { return impl_->workerStop; });
-                if (impl_->workerStop) {
+                if (impl_->workerSignal.wait_for(inner, pause, [this] { return impl_->workerStop; })) {
                     return;
                 }
             }
-            // The state lock is released before the wait above and before this
+            // The state lock is released during the wait above and before this
             // call: the worker never holds the state lock while waiting.
             const auto result = tick();
             (void)result;
-            if (!impl_->options.worker_interval.is_zero()) {
-                std::this_thread::sleep_for(std::chrono::nanoseconds(impl_->options.worker_interval.nanos()));
-            }
+            pause = interval;
         }
     });
+    impl_->workerStarted = true;
 }
 
 void Engine::stop_worker() {
+    if (inside_adapter(*impl_)) {
+        return;
+    }
+    std::thread worker;
     {
-        std::lock_guard<std::mutex> guard(impl_->state);
+        std::unique_lock<std::mutex> guard(impl_->state);
         if (!impl_->workerStarted) {
             return;
         }
+        if (impl_->workerStop) {
+            // Another caller is stopping the worker already. The thread is joined
+            // once, and both callers return when it has ended.
+            const std::uint64_t seen = impl_->workerStops;
+            impl_->workerSignal.wait(guard, [this, seen] { return impl_->workerStops != seen; });
+            return;
+        }
         impl_->workerStop = true;
+        worker = std::move(impl_->worker);
     }
     impl_->workerSignal.notify_all();
     // Joining happens without the state lock: the worker must be able to take
     // the lock in order to finish the tick it is running.
-    if (impl_->worker.joinable()) {
-        impl_->worker.join();
+    if (worker.joinable()) {
+        worker.join();
     }
-    std::lock_guard<std::mutex> guard(impl_->state);
-    impl_->workerStarted = false;
-    impl_->worker = std::thread{};
+    {
+        std::lock_guard<std::mutex> guard(impl_->state);
+        impl_->workerStarted = false;
+        ++impl_->workerStops;
+    }
+    impl_->workerSignal.notify_all();
 }
 
 bool Engine::worker_running() const noexcept {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->workerStarted;
 }
 
 Epoch Engine::epoch() const noexcept {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->epoch;
 }
 
 std::string Engine::incarnation() const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->incarnationName;
 }
 
 std::uint64_t Engine::sequence() const noexcept {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->sequence;
 }
 
@@ -1113,8 +1291,8 @@ std::uint64_t Engine::sequence() const noexcept {
 // ---------------------------------------------------------------------------
 
 Result<EvidenceId> Engine::observe(const AdapterObservation& observation) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1136,8 +1314,8 @@ Result<EvidenceId> Engine::observe(const AdapterObservation& observation) {
 }
 
 Result<AuthorityRef> Engine::accept_authority(Domain domain, const AuthorityRef& reference) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1152,8 +1330,8 @@ Result<AuthorityRef> Engine::accept_authority(Domain domain, const AuthorityRef&
 }
 
 Result<AuthorityRef> Engine::retire_authority(Domain domain, std::string_view reason) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1172,17 +1350,17 @@ Result<AuthorityRef> Engine::retire_authority(Domain domain, std::string_view re
 }
 
 EvidenceView Engine::view(Domain domain) const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->evidence.view(domain);
 }
 
 std::optional<AuthorityRef> Engine::current_authority(Domain domain) const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->ledger.current(domain);
 }
 
 std::vector<Observation> Engine::observations(Domain domain) const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     return impl_->evidence.observations_for(domain);
 }
 
@@ -1190,9 +1368,27 @@ std::vector<Observation> Engine::observations(Domain domain) const {
 // Plans
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// A step is verified by the effect of one request. The coordinator would report
+// a step with several of them as verified after the first and never send the
+// others, so such a plan is refused rather than half carried out.
+[[nodiscard]] Result<bool> require_single_requests(const Plan& plan) {
+    for (const StepSpec& spec : plan.steps()) {
+        if (spec.requests.size() > 1 || spec.compensation_requests.size() > 1) {
+            return errors::unsupported("plan.request_count",
+                                       "a step carries one request and one compensation request; declare one step "
+                                       "for each request");
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 Result<PlanId> Engine::propose_plan(const PlanDefinition& definition) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1202,7 +1398,8 @@ Result<PlanId> Engine::propose_plan(const PlanDefinition& definition) {
         return errors::limit_exceeded("plan.step_count", "the plan exceeds the configured maximum step count");
     }
 
-    auto id = impl_->ids.allocate(IdKind::Plan);
+    auto id = allocate_unused(*impl_, IdKind::Plan,
+                              [this](const Id& value) { return impl_->plans.count(PlanId{value}) != 0; });
     if (!id.has_value()) {
         return errors::overflow("plan.identity", "the plan identity counter is exhausted");
     }
@@ -1225,14 +1422,18 @@ Result<PlanId> Engine::propose_plan(const PlanDefinition& definition) {
     if (!shape.has_value()) {
         return shape.error();
     }
+    auto single = require_single_requests(plan);
+    if (!single.has_value()) {
+        return single.error();
+    }
 
     impl_->plans[planId] = std::move(plan);
     return planId;
 }
 
 Result<PlanId> Engine::publish_plan(const PlanId& planId) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1260,8 +1461,8 @@ Result<PlanId> Engine::publish_plan(const PlanId& planId) {
 }
 
 Result<bool> Engine::supersede_plan(const PlanId& planId, std::string_view reason) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1300,7 +1501,7 @@ Result<bool> Engine::supersede_plan(const PlanId& planId, std::string_view reaso
 }
 
 std::optional<Plan> Engine::plan(const PlanId& id) const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     const auto it = impl_->plans.find(id);
     if (it == impl_->plans.end()) {
         return std::nullopt;
@@ -1309,7 +1510,7 @@ std::optional<Plan> Engine::plan(const PlanId& id) const {
 }
 
 std::vector<PlanId> Engine::plan_ids() const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     std::vector<PlanId> ids;
     ids.reserve(impl_->plans.size());
     for (const auto& [id, value] : impl_->plans) {
@@ -1364,8 +1565,8 @@ namespace {
 
 
 Result<ExecutionId> Engine::start_execution(const PlanId& planId) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1378,12 +1579,17 @@ Result<ExecutionId> Engine::start_execution(const PlanId& planId) {
     if (planIt->second.status() != PlanStatus::Published) {
         return errors::precondition_failed("plan.not_published", "the plan has not been published");
     }
+    auto single = require_single_requests(planIt->second);
+    if (!single.has_value()) {
+        return single.error();
+    }
     auto current = require_current_authority(planIt->second, impl_->ledger);
     if (!current.has_value()) {
         return current.error();
     }
 
-    auto id = impl_->ids.allocate(IdKind::Execution);
+    auto id = allocate_unused(*impl_, IdKind::Execution,
+                              [this](const Id& value) { return impl_->executions.count(ExecutionId{value}) != 0; });
     if (!id.has_value()) {
         return errors::overflow("execution.identity", "the execution identity counter is exhausted");
     }
@@ -1402,7 +1608,7 @@ Result<ExecutionId> Engine::start_execution(const PlanId& planId) {
 }
 
 std::vector<ExecutionId> Engine::execution_ids() const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     std::vector<ExecutionId> ids;
     ids.reserve(impl_->executions.size());
     for (const auto& [id, state] : impl_->executions) {
@@ -1413,7 +1619,7 @@ std::vector<ExecutionId> Engine::execution_ids() const {
 }
 
 std::optional<ExecutionView> Engine::execution(const ExecutionId& id) const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     const auto it = impl_->executions.find(id);
     if (it == impl_->executions.end()) {
         return std::nullopt;
@@ -1467,14 +1673,17 @@ std::optional<ExecutionView> Engine::execution(const ExecutionId& id) const {
         if (lhs.attempt_number != rhs.attempt_number) {
             return lhs.attempt_number < rhs.attempt_number;
         }
+        if (lhs.kind != rhs.kind) {
+            return lhs.kind < rhs.kind;
+        }
         return lhs.id < rhs.id;
     });
     return view;
 }
 
 Result<bool> Engine::cancel_execution(const ExecutionId& id, std::string_view reason) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1497,8 +1706,8 @@ Result<bool> Engine::cancel_execution(const ExecutionId& id, std::string_view re
 }
 
 Result<bool> Engine::abandon_execution(const ExecutionId& id, std::string_view reason) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1528,8 +1737,8 @@ Result<bool> Engine::abandon_execution(const ExecutionId& id, std::string_view r
 }
 
 Result<bool> Engine::begin_compensation(const ExecutionId& id, std::string_view reason) {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -1561,12 +1770,12 @@ Result<bool> Engine::begin_compensation(const ExecutionId& id, std::string_view 
 
     const auto now = impl_->clock->now();
     StateApplier applier{*impl_, false};
-    ++state.compensationRounds;
-    state.compensationActive = true;
     auto lifecycle = applier.op_lifecycle(state, Lifecycle::Compensating, std::string{reason}, now);
     if (!lifecycle.has_value()) {
         return lifecycle.error();
     }
+    ++state.compensationRounds;
+    state.compensationActive = true;
     return true;
 }
 
@@ -1790,16 +1999,39 @@ struct TickContext {
     bool didWork{false};
 
     [[nodiscard]] std::uint32_t max_attempts_per_step() const { return impl->options.max_attempts_per_step; }
+
+    // True when a step that has used this many attempts may not start another.
+    [[nodiscard]] bool budget_spent(const ExecState& state, std::uint32_t used) const {
+        const auto index = impl->attemptIndex.find(state.id);
+        const std::size_t total = index == impl->attemptIndex.end() ? 0 : index->second.size();
+        return used >= max_attempts_per_step() || total >= impl->options.max_attempts_per_execution;
+    }
 };
+
+// Records an attempt as it is now. An attempt that says exactly what is recorded
+// already is not recorded again: a request that stays unresolved would otherwise
+// grow the journal with every tick.
+[[nodiscard]] Result<bool> record_attempt(TickContext& context, const Attempt& attempt) {
+    const auto known = context.impl->attempts.find(attempt.id());
+    if (known != context.impl->attempts.end() && known->second.status() == attempt.status() &&
+        known->second.ambiguous() == attempt.ambiguous() && known->second.detail() == attempt.detail() &&
+        json::encode(AttemptCodec::to_json(known->second)) == json::encode(AttemptCodec::to_json(attempt))) {
+        return true;
+    }
+    auto written = context.applier->op_update_attempt(attempt, RecordKind::AttemptAssessed);
+    if (!written.has_value()) {
+        return written.error();
+    }
+    context.didWork = true;
+    return true;
+}
 
 // Applies a response outcome to an attempt, then propagates the resulting state
 // into the step state machine. The attempt is made durable first, and the step
-// is recorded against it afterwards.
-[[nodiscard]] Result<bool> apply_outcome(TickContext& context, ExecState& state, const StepSpec& spec, Attempt& attempt,
-                                         const ResponseOutcome& outcome, bool compensating) {
-    const AttemptStatus previousStatus = attempt.status();
-    const bool changed = previousStatus != outcome.status || attempt.ambiguous() != outcome.ambiguous ||
-                         attempt.detail() != outcome.detail;
+// is recorded against it afterwards. The attempt is changed on a copy, so that
+// memory never shows an outcome the log refused.
+[[nodiscard]] Result<bool> apply_outcome(TickContext& context, ExecState& state, const StepSpec& spec,
+                                         Attempt attempt, const ResponseOutcome& outcome) {
     AttemptMutation::assign_status(attempt, outcome.status, outcome.ambiguous, outcome.detail);
     if (outcome.acknowledged) {
         AttemptMutation::record_acknowledgement(attempt, outcome.detail, context.now);
@@ -1809,103 +2041,28 @@ struct TickContext {
                                            outcome.expectationDigest, outcome.authority, outcome.evidence,
                                            outcome.detail, context.now);
     }
-    if (changed || outcome.observed || outcome.acknowledged) {
-        auto written = context.applier->op_update_attempt(attempt, RecordKind::AttemptAssessed);
-        if (!written.has_value()) {
-            return written.error();
-        }
+    auto written = record_attempt(context, attempt);
+    if (!written.has_value()) {
+        return written.error();
     }
 
     StepRuntime& runtime = state.steps[spec.id];
-    if (!compensating) {
-        switch (outcome.status) {
-            case AttemptStatus::Refused:
-            case AttemptStatus::Failed:
-                if (runtime.attempts >= context.max_attempts_per_step()) {
-                    auto transition = context.applier->op_step_state(
-                        state, spec.id,
-                        outcome.status == AttemptStatus::Refused ? StepState::Refused : StepState::Failed,
-                        context.now);
-                    if (!transition.has_value()) {
-                        return transition.error();
-                    }
-                } else if (runtime.state == StepState::Dispatched || runtime.state == StepState::Acknowledged) {
-                    // A definite "no effect" answer spends one attempt. While the
-                    // budget remains the step returns to a dispatchable state so
-                    // that a later tick issues a new attempt, with a new attempt
-                    // number and therefore a new idempotency key. The key of the
-                    // spent attempt is never reused.
-                    auto transition = context.applier->op_step_state(state, spec.id, StepState::Ready, context.now);
-                    if (!transition.has_value()) {
-                        return transition.error();
-                    }
-                }
-                break;
-            case AttemptStatus::Unverifiable:
-                // An unverifiable outcome is uncertain, not a definite absence of
-                // an effect, so the coordinator must not reissue it on its own
-                // initiative. It becomes a failure only once the attempt budget
-                // is spent.
-                if (runtime.attempts >= context.max_attempts_per_step()) {
-                    auto transition = context.applier->op_step_state(state, spec.id, StepState::Failed, context.now);
-                    if (!transition.has_value()) {
-                        return transition.error();
-                    }
-                }
-                break;
-            case AttemptStatus::EffectPresent: {
-                runtime.authority = AttemptMutation::assessment_of(attempt).authority;
-                runtime.evidence = AttemptMutation::assessment_of(attempt).observed;
-                runtime.verifiedAt = context.now;
-                auto transition = context.applier->op_step_state(state, spec.id, StepState::Verified, context.now);
-                if (!transition.has_value()) {
-                    return transition.error();
-                }
-                if (attempt.binding().point_of_no_return) {
-                    state.pointOfNoReturn = true;
-                }
-                break;
-            }
-            case AttemptStatus::Dispatched:
-            case AttemptStatus::Pending:
-            case AttemptStatus::Superseded:
-                break;
+    const auto next = step_state_after(attempt, spec, runtime, context.max_attempts_per_step());
+    if (next.has_value() && *next != runtime.state) {
+        auto transition = context.applier->op_step_state(state, spec.id, *next, context.now);
+        if (!transition.has_value()) {
+            return transition.error();
         }
-        if (AttemptMutation::has_acknowledgement(attempt) && runtime.state == StepState::Dispatched) {
-            auto transition = context.applier->op_step_state(state, spec.id, StepState::Acknowledged, context.now);
-            if (!transition.has_value()) {
-                return transition.error();
-            }
-        }
-    } else {
-        switch (outcome.status) {
-            case AttemptStatus::EffectPresent: {
-                runtime.compensated = true;
-                auto transition =
-                    context.applier->op_step_state(state, spec.id, StepState::Compensated, context.now);
-                if (!transition.has_value()) {
-                    return transition.error();
-                }
-                break;
-            }
-            case AttemptStatus::Refused:
-            case AttemptStatus::Failed:
-            case AttemptStatus::Unverifiable:
-                if (spec.compensation_required) {
-                    auto transition =
-                        context.applier->op_step_state(state, spec.id, StepState::Uncompensable, context.now);
-                    if (!transition.has_value()) {
-                        return transition.error();
-                    }
-                }
-                break;
-            case AttemptStatus::Dispatched:
-            case AttemptStatus::Pending:
-            case AttemptStatus::Superseded:
-                break;
+        context.didWork = true;
+    }
+    if (outcome.status == AttemptStatus::EffectPresent && attempt.kind() == AttemptKind::Forward) {
+        runtime.authority = AttemptMutation::assessment_of(attempt).authority;
+        runtime.evidence = AttemptMutation::assessment_of(attempt).observed;
+        runtime.verifiedAt = context.now;
+        if (attempt.binding().point_of_no_return) {
+            state.pointOfNoReturn = true;
         }
     }
-    context.didWork = true;
     return true;
 }
 
@@ -1916,13 +2073,10 @@ struct TickContext {
                                                const RequestBinding& binding, AttemptKind kind, bool compensating) {
     StepRuntime& runtime = state.steps[spec.id];
     const std::uint32_t number = compensating ? runtime.compensationAttempts + 1 : runtime.attempts + 1;
-    if (compensating) {
-        runtime.compensationAttempts = number;
-    } else {
-        runtime.attempts = number;
-    }
 
-    auto id = context.impl->ids.allocate(IdKind::Attempt);
+    auto id = allocate_unused(*context.impl, IdKind::Attempt, [&context](const Id& value) {
+        return context.impl->attempts.count(AttemptId{value}) != 0;
+    });
     if (!id.has_value()) {
         return errors::overflow("attempt.identity", "the attempt identity counter is exhausted");
     }
@@ -1932,6 +2086,11 @@ struct TickContext {
     auto written = context.applier->op_commit_attempt(attempt, RecordKind::AttemptCommitted);
     if (!written.has_value()) {
         return written.error();
+    }
+    if (compensating) {
+        runtime.compensationAttempts = number;
+    } else {
+        runtime.attempts = number;
     }
     auto transition = context.applier->op_step_state(
         state, spec.id, compensating ? StepState::Compensating : StepState::Dispatched, context.now);
@@ -1950,19 +2109,30 @@ struct TickContext {
     return attemptId;
 }
 
-// Calls the adapter with the state lock held and marks adapter execution so
-// that a re-entrant engine call is refused rather than deadlocked.
+// Calls the adapter with the state lock held and marks the thread that runs it,
+// so that a re-entrant engine call is refused rather than deadlocked. What an
+// adapter throws is a transport failure like any other: the request may have
+// been carried out, so its attempt must not be lost with the exception.
 [[nodiscard]] Result<AdapterResponse> invoke_adapter(Engine::Impl& impl, const Request& request, bool dispatch) {
     impl.adapterActive = true;
+    impl.adapterThread.store(std::this_thread::get_id());
     struct Guard {
         Engine::Impl* impl{nullptr};
-        ~Guard() { impl->adapterActive = false; }
+        ~Guard() {
+            impl->adapterThread.store(std::thread::id{});
+            impl->adapterActive = false;
+        }
     } guard{&impl};
-
-    if (dispatch) {
-        return impl.port->dispatch(request);
+    try {
+        if (dispatch) {
+            return impl.port->dispatch(request);
+        }
+        return impl.port->inspect(request);
+    } catch (const std::exception& failure) {
+        return errors::operation_failed("adapter.exception", failure.what());
+    } catch (...) {
+        return errors::operation_failed("adapter.exception", "the adapter ended with an exception");
     }
-    return impl.port->inspect(request);
 }
 
 [[nodiscard]] Result<bool> accept_adapter_observation(TickContext& context,
@@ -1980,11 +2150,17 @@ struct TickContext {
                        observation.observed_at(),
                        observation.authority(),
                        observation.stale()};
+    if (!context.impl->evidence.check(stored).accepted) {
+        // The store refuses it, so it is no evidence and confirms nothing. The
+        // request it came with has been sent all the same, and what the response
+        // says about it still has to be recorded.
+        return true;
+    }
     auto accepted = context.applier->op_accept_observation(stored);
     if (!accepted.has_value()) {
         return accepted.error();
     }
-    context.didWork = true;
+    context.didWork = context.didWork || accepted.value();
     return true;
 }
 
@@ -1996,7 +2172,7 @@ struct TickContext {
         return attemptId.error();
     }
 
-    Attempt& attempt = context.impl->attempts[attemptId.value()];
+    Attempt attempt = context.impl->attempts[attemptId.value()];
     AttemptMutation::count_dispatch(attempt);
     AttemptMutation::set_dispatch_intent(attempt, context.now);
     const Request request = make_request(attempt);
@@ -2009,7 +2185,7 @@ struct TickContext {
         AttemptMutation::assign_status(attempt, AttemptStatus::Dispatched, true,
                                       "the adjacent authority could not be reached: " +
                                           response.error().describe());
-        auto written = context.applier->op_update_attempt(attempt, RecordKind::AttemptAssessed);
+        auto written = record_attempt(context, attempt);
         if (!written.has_value()) {
             return written.error();
         }
@@ -2038,7 +2214,7 @@ struct TickContext {
     }
 
     const ResponseOutcome outcome = interpret_response(*context.impl, attempt, response.value());
-    auto applied = apply_outcome(context, state, spec, attempt, outcome, compensating);
+    auto applied = apply_outcome(context, state, spec, attempt, outcome);
     if (!applied.has_value()) {
         return applied.error();
     }
@@ -2061,6 +2237,9 @@ struct TickContext {
 [[nodiscard]] Result<bool> reconcile_attempt(TickContext& context, ExecState& state, const StepSpec& spec,
                                              Attempt& attempt) {
     if (context.impl->options.restart_policy == RestartPolicy::ReportOnly) {
+        if (attempt.epoch() != context.impl->epoch) {
+            AttemptMutation::set_ambiguity(attempt, true);
+        }
         return false;
     }
     const Request request = make_request(attempt);
@@ -2068,8 +2247,9 @@ struct TickContext {
     if (!response.has_value()) {
         const std::string reconcileDetail =
             "reconciliation could not reach the adjacent authority: " + response.error().describe();
-        AttemptMutation::assign_status(attempt, attempt.status(), true, reconcileDetail);
-        auto written = context.applier->op_update_attempt(attempt, RecordKind::AttemptAssessed);
+        Attempt unreachable = attempt;
+        AttemptMutation::assign_status(unreachable, attempt.status(), true, reconcileDetail);
+        auto written = record_attempt(context, unreachable);
         if (!written.has_value()) {
             return written.error();
         }
@@ -2090,9 +2270,7 @@ struct TickContext {
     const ResponseOutcome outcome = interpret_response(*context.impl, attempt, response.value());
     // Reconciliation resolves the ambiguity: the coordinator now knows what the
     // authority recorded, whether or not that is a definite effect.
-    AttemptMutation::set_ambiguity(attempt, false);
-    auto applied =
-        apply_outcome(context, state, spec, attempt, outcome, attempt.kind() == AttemptKind::Compensation);
+    auto applied = apply_outcome(context, state, spec, attempt, outcome);
     if (!applied.has_value()) {
         return applied.error();
     }
@@ -2117,8 +2295,14 @@ struct TickContext {
     }
     StepRuntime& runtime = state.steps[spec.id];
     const bool compensating = attempt.kind() == AttemptKind::Compensation;
-    const std::uint32_t used = compensating ? runtime.compensationAttempts : runtime.attempts;
-    if (used >= context.max_attempts_per_step()) {
+    if (compensating != (state.lifecycle == Lifecycle::Compensating)) {
+        // Once compensation has begun, no forward effect is requested again.
+        return true;
+    }
+    if (compensating && runtime.state == StepState::Uncompensable) {
+        return true;
+    }
+    if (context.budget_spent(state, compensating ? runtime.compensationAttempts : runtime.attempts)) {
         return true;
     }
     auto redispatch = dispatch_attempt(context, state, spec, attempt.binding(), compensating);
@@ -2135,6 +2319,91 @@ struct TickContext {
 //   3. assessment of in-flight attempts against current evidence;
 //   4. readiness evaluation, gate evaluation and dispatch;
 //   5. completion, failure and deadline derivation.
+[[nodiscard]] std::vector<Domain> changed_domains(const Plan& plan, const AuthorityLedger& ledger) {
+    std::vector<Domain> changed;
+    for (const auto& [domain, requirement] : plan.authority_requirements()) {
+        const auto current = ledger.current(domain);
+        if (!current.has_value() || *current != requirement) {
+            changed.push_back(domain);
+        }
+    }
+    return changed;
+}
+
+// The age a plan allows the evidence of its domains to have: the bound it names,
+// or the coordinator's default where it names none. Zero means no bound.
+[[nodiscard]] bool plan_evidence_is_fresh(const Engine::Impl& impl, const Plan& plan, TimePoint now) {
+    const auto fresh = [&impl, now](Domain domain, Duration bound) {
+        return bound.is_zero() || impl.evidence.view(domain).is_current(now, bound);
+    };
+    for (const auto& [domain, bound] : plan.freshness_requirements()) {
+        if (!fresh(domain, bound)) {
+            return false;
+        }
+    }
+    for (const auto& [domain, requirement] : plan.authority_requirements()) {
+        (void)requirement;
+        if (plan.freshness_requirements().count(domain) == 0 && !fresh(domain, impl.options.default_freshness)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// States why an execution waits. Saying the same again records nothing.
+[[nodiscard]] Result<bool> state_reason(TickContext& context, ExecState& state, Lifecycle lifecycle,
+                                        const char* reason) {
+    if (state.lifecycle == lifecycle && state.reason == reason) {
+        return true;
+    }
+    auto written = context.applier->op_lifecycle(state, lifecycle, reason, context.now);
+    if (!written.has_value()) {
+        return written.error();
+    }
+    context.didWork = true;
+    return true;
+}
+
+// Ends a compensation walk that is through, or states why it cannot end.
+[[nodiscard]] Result<bool> finish_compensation(TickContext& context, ExecState& state, const Plan& plan) {
+    bool unresolved = false;
+    bool unverifiable = false;
+    for (const auto& [key, attemptId] : context.impl->attemptIndex[state.id]) {
+        const auto attempt = context.impl->attempts.find(attemptId);
+        if (attempt == context.impl->attempts.end()) {
+            continue;
+        }
+        // A request that is still in flight, in either direction, may change the
+        // facility after the walk.
+        unresolved = unresolved || attempt->second.status() == AttemptStatus::Dispatched;
+        unverifiable = unverifiable || (std::get<1>(key) == AttemptKind::Forward &&
+                                        attempt->second.status() == AttemptStatus::Unverifiable);
+    }
+    bool remaining = false;
+    for (const auto& [step, runtime] : state.steps) {
+        (void)step;
+        remaining = remaining || runtime.verified() || runtime.state == StepState::Compensating;
+    }
+    if (unresolved) {
+        return true;
+    }
+    if (!remaining && !unverifiable) {
+        auto closed = close_execution(*context.applier, state, Lifecycle::Compensated, "compensation finished",
+                                      context.now);
+        if (!closed.has_value()) {
+            return closed.error();
+        }
+        state.compensationActive = false;
+        context.didWork = true;
+        return true;
+    }
+    if (remaining && !compute_ready_steps(plan, state.steps, true).empty()) {
+        return true;
+    }
+    return state_reason(context, state, Lifecycle::Compensating,
+                        remaining ? kReasonNotCompensable : kReasonUnverifiable);
+}
+
 [[nodiscard]] Result<bool> execute_plan(TickContext& context, ExecState& state) {
     const auto planIt = context.impl->plans.find(state.plan);
     if (planIt == context.impl->plans.end()) {
@@ -2144,24 +2413,21 @@ struct TickContext {
 
     // Stage 1: the plan binding is checked on every tick. A binding that is no
     // longer current fences the execution rather than adapting the plan.
-    for (const auto& [domain, requirement] : plan.authority_requirements()) {
-        const auto current = context.impl->ledger.current(domain);
-        if (!current.has_value() || *current != requirement) {
-            auto fenced = context.applier->op_fence(state, state.fenced, kReasonStaleAuthority, context.now);
-            if (!fenced.has_value()) {
-                return fenced.error();
-            }
-            auto lifecycle =
-                context.applier->op_lifecycle(state, Lifecycle::Stale, kReasonStaleAuthority, context.now);
-            if (!lifecycle.has_value()) {
-                return lifecycle.error();
-            }
-            if (context.report != nullptr) {
-                context.report->fenced.push_back(state.id);
-            }
-            context.didWork = true;
-            return true;
+    const std::vector<Domain> changed = changed_domains(plan, context.impl->ledger);
+    if (!changed.empty()) {
+        auto fenced = context.applier->op_fence(state, changed, kReasonStaleAuthority, context.now);
+        if (!fenced.has_value()) {
+            return fenced.error();
         }
+        auto lifecycle = context.applier->op_lifecycle(state, Lifecycle::Stale, kReasonStaleAuthority, context.now);
+        if (!lifecycle.has_value()) {
+            return lifecycle.error();
+        }
+        if (context.report != nullptr) {
+            context.report->fenced.push_back(state.id);
+        }
+        context.didWork = true;
+        return true;
     }
 
     // Stage 2: unresolved attempts. An attempt still marked Dispatched while
@@ -2188,9 +2454,6 @@ struct TickContext {
                                     "the attempt refers to a step that is not in the plan");
         }
         const bool staleIncarnation = attempt.epoch().value() != context.impl->epoch.value();
-        if (staleIncarnation) {
-            AttemptMutation::set_ambiguity(attempt, true);
-        }
         auto reconciled = reconcile_attempt(context, state, *spec, attempt);
         if (!reconciled.has_value()) {
             return reconciled.error();
@@ -2210,7 +2473,7 @@ struct TickContext {
         if (attempt == context.impl->attempts.end()) {
             continue;
         }
-        if (attempt->second.status() != AttemptStatus::Dispatched || attempt->second.ambiguous()) {
+        if (attempt->second.status() != AttemptStatus::Dispatched) {
             continue;
         }
         inflight.push_back(attemptId);
@@ -2236,8 +2499,7 @@ struct TickContext {
         outcome.status = AttemptStatus::Unverifiable;
         outcome.effect = EffectStatus::Unverifiable;
         outcome.detail = "the observation budget expired without authoritative evidence";
-        auto applied = apply_outcome(context, state, *spec, attempt, outcome,
-                                     attempt.kind() == AttemptKind::Compensation);
+        auto applied = apply_outcome(context, state, *spec, attempt, outcome);
         if (!applied.has_value()) {
             return applied.error();
         }
@@ -2249,6 +2511,26 @@ struct TickContext {
 
     // Stage 4: readiness, gates and dispatch.
     const bool compensating = state.lifecycle == Lifecycle::Compensating;
+    if (compensating && state.pointOfNoReturn) {
+        // A forward request that was in flight when compensation began turned out
+        // to be the point of no return.
+        return state_reason(context, state, Lifecycle::Compensating, kReasonPointOfNoReturn);
+    }
+    if (compensating) {
+        for (const StepSpec& spec : plan.steps()) {
+            if (spec.compensable || !state.steps[spec.id].verified()) {
+                continue;
+            }
+            // The plan declares no way back. A step that made no request changed
+            // nothing, so there is nothing to undo either.
+            auto transition = context.applier->op_step_state(
+                state, spec.id, spec.requests.empty() ? StepState::Compensated : StepState::Uncompensable, context.now);
+            if (!transition.has_value()) {
+                return transition.error();
+            }
+            context.didWork = true;
+        }
+    }
     const std::vector<StepId> ready = compute_ready_steps(plan, state.steps, compensating);
     std::uint32_t dispatchedThisTick = 0;
     for (const StepId& stepId : ready) {
@@ -2261,23 +2543,13 @@ struct TickContext {
         }
         StepRuntime& runtime = state.steps[stepId];
         if (compensating) {
-            if (spec->compensation_requests.empty()) {
-                runtime.compensated = true;
+            if (context.budget_spent(state, runtime.compensationAttempts)) {
                 auto transition =
-                    context.applier->op_step_state(state, stepId, StepState::Compensated, context.now);
+                    context.applier->op_step_state(state, stepId, StepState::Uncompensable, context.now);
                 if (!transition.has_value()) {
                     return transition.error();
                 }
-                continue;
-            }
-            if (runtime.compensationAttempts >= context.max_attempts_per_step()) {
-                if (spec->compensation_required && runtime.state != StepState::Uncompensable) {
-                    auto transition =
-                        context.applier->op_step_state(state, stepId, StepState::Uncompensable, context.now);
-                    if (!transition.has_value()) {
-                        return transition.error();
-                    }
-                }
+                context.didWork = true;
                 continue;
             }
             auto dispatched = dispatch_attempt(context, state, *spec, spec->compensation_requests.front(), true);
@@ -2288,11 +2560,23 @@ struct TickContext {
             continue;
         }
 
+        if (!spec->deadline.is_zero() && !spec->deadline.is_after(context.now)) {
+            // Too late to request anything; the deadline check below fences the
+            // execution.
+            continue;
+        }
         // Readiness gates are evaluated against accepted evidence only. A gate
         // that cannot be evaluated is a gate that is not satisfied.
         bool gatesSatisfied = true;
         std::string gateReason;
+        if (!plan_evidence_is_fresh(*context.impl, plan, context.now)) {
+            gatesSatisfied = false;
+            gateReason = "evidence for a domain of the plan is older than the plan allows";
+        }
         for (const ReadinessGate& gate : spec->gates) {
+            if (!gatesSatisfied) {
+                break;
+            }
             const EvidenceView view = context.impl->evidence.view(gate.domain);
             if (!view.established()) {
                 gatesSatisfied = false;
@@ -2357,11 +2641,12 @@ struct TickContext {
             context.didWork = true;
             continue;
         }
-        if (runtime.attempts >= context.max_attempts_per_step()) {
+        if (context.budget_spent(state, runtime.attempts)) {
             auto transition = context.applier->op_step_state(state, stepId, StepState::Failed, context.now);
             if (!transition.has_value()) {
                 return transition.error();
             }
+            context.didWork = true;
             continue;
         }
         auto dispatched = dispatch_attempt(context, state, *spec, spec->requests.front(), false);
@@ -2373,27 +2658,7 @@ struct TickContext {
 
     // Stage 5: completion, failure and deadline derivation.
     if (compensating) {
-        bool allCompensated = true;
-        for (const StepSpec& spec : plan.steps()) {
-            const StepRuntime& runtime = state.steps[spec.id];
-            if (!runtime.verified()) {
-                continue;
-            }
-            if (runtime.state != StepState::Compensated && runtime.state != StepState::Uncompensable) {
-                allCompensated = false;
-                break;
-            }
-        }
-        if (allCompensated) {
-            state.compensationActive = false;
-            auto closed = close_execution(*context.applier, state, Lifecycle::Compensated,
-                                          "compensation finished", context.now);
-            if (!closed.has_value()) {
-                return closed.error();
-            }
-            context.didWork = true;
-        }
-        return true;
+        return finish_compensation(context, state, plan);
     }
 
     bool allVerified = true;
@@ -2423,15 +2688,15 @@ struct TickContext {
         // A step that cannot make progress stops the execution. The coordinator
         // does not choose compensation or abandonment on its own: it reports
         // the decision the operator has to make.
-        auto blocked = context.applier->op_lifecycle(state, Lifecycle::Blocked,
-                                                     "a step failed and no attempt budget remains", context.now);
+        const bool known = state.lifecycle == Lifecycle::Blocked;
+        auto blocked =
+            state_reason(context, state, Lifecycle::Blocked, "a step failed and no attempt budget remains");
         if (!blocked.has_value()) {
             return blocked.error();
         }
-        if (context.report != nullptr) {
+        if (context.report != nullptr && !known) {
             context.report->failed.push_back(state.id);
         }
-        context.didWork = true;
         return true;
     }
 
@@ -2463,21 +2728,20 @@ struct TickContext {
     // Blocked detection: nothing ready, nothing in flight, no failure. The
     // execution is stalled on a dependency that cannot become satisfied.
     if (ready.empty() && state.inFlight.empty()) {
-        bool progressPossible = false;
+        bool waiting = false;
+        bool unverifiable = false;
         for (const StepSpec& spec : plan.steps()) {
             const StepRuntime& runtime = state.steps[spec.id];
-            if (runtime.state == StepState::Pending || runtime.state == StepState::Ready) {
-                progressPossible = true;
-                break;
-            }
+            waiting = waiting || runtime.state == StepState::Pending || runtime.state == StepState::Ready;
+            // Sent, no longer in flight and not resolved: its outcome could not be
+            // verified, and it is not reissued.
+            unverifiable = unverifiable || runtime.state == StepState::Dispatched ||
+                           runtime.state == StepState::Acknowledged;
         }
-        if (progressPossible) {
-            auto blocked = context.applier->op_lifecycle(
-                state, Lifecycle::Blocked, "no step can become ready with the evidence available", context.now);
-            if (!blocked.has_value()) {
-                return blocked.error();
-            }
-            context.didWork = true;
+        if (waiting || unverifiable) {
+            return state_reason(context, state, Lifecycle::Blocked,
+                                unverifiable ? kReasonUnverifiable
+                                             : "no step can become ready with the evidence available");
         }
     }
     return true;
@@ -2486,8 +2750,8 @@ struct TickContext {
 }  // namespace
 
 Result<TickReport> Engine::tick() {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (impl_->log->poisoned()) {
@@ -2524,8 +2788,8 @@ Result<TickReport> Engine::tick() {
 }
 
 Result<std::vector<ExecutionId>> Engine::audit_authority() {
-    std::lock_guard<std::mutex> guard(impl_->state);
-    if (impl_->adapterActive) {
+    const auto guard = enter(*impl_);
+    if (!guard.owns_lock()) {
         return errors::internal("engine.reentrant", "the engine was called from inside an adapter callback");
     }
     if (!impl_->opened) {
@@ -2568,7 +2832,7 @@ Result<std::vector<ExecutionId>> Engine::audit_authority() {
 }
 
 std::string Engine::snapshot_json() const {
-    std::lock_guard<std::mutex> guard(impl_->state);
+    const auto guard = enter(*impl_);
     json::Object root;
     root["epoch"] = json::Value{static_cast<unsigned long long>(impl_->epoch.value())};
     root["incarnation"] = json::Value{impl_->incarnationName};

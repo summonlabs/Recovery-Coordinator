@@ -36,6 +36,10 @@ recoveryctl check  --snapshot <path>         # is this snapshot canonically enco
 recoveryctl plan   --snapshot <path> [--plan <id>]        # one stored plan, canonical JSON
 ```
 
+`dump` and `snapshot` open the journal for reading only. They take no lock, so
+they also work while the coordinator that owns the journal is running, and they
+leave a torn tail where it is. `verify` takes the lock and repairs a torn tail.
+
 `snapshot` replays an in-process copy of the committed records. It never writes
 to the operator's journal, and the snapshot it prints is explicitly *not* a
 published generation: it names the epoch it claimed for the replay so that
@@ -70,7 +74,7 @@ Options that exist to make failure testable:
 | `--epoch <n>` | the epoch to claim; must be strictly greater than any epoch in the journal |
 | `--incarnation <name>` | the human name recorded with the epoch |
 | `--lose-response-after <n>` | the synthetic authority applies the effect and then the response is lost |
-| `--crash-after <n>` | the process exits abruptly after record `n` |
+| `--crash-after <n>` | the process exits abruptly after tick `n`, counted from 0 |
 | `--crash-at-end` | the process exits abruptly without a graceful close |
 
 The child prints one summary line per tick and a final

@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "arguments.hpp"
 #include "recovery/adapters/synthetic.hpp"
 #include "recovery/engine.hpp"
 #include "recovery/error.hpp"
@@ -118,15 +119,37 @@ private:
     bool poisoned_{false};
 };
 
-}  // namespace
+[[nodiscard]] std::optional<std::string> refuse_arguments(const std::string& command, int argc, char** argv) {
+    using recovery_tools::problem_with;
+    if (command == "verify") {
+        return problem_with(argc, argv, 2, {{"--journal"}, {"--allow-create", false}});
+    }
+    if (command == "dump") {
+        return problem_with(argc, argv, 2, {{"--journal"}, {"--json", false}});
+    }
+    if (command == "check") {
+        return problem_with(argc, argv, 2, {{"--snapshot"}});
+    }
+    if (command == "plan") {
+        return problem_with(argc, argv, 2, {{"--snapshot"}, {"--plan"}});
+    }
+    if (command == "snapshot") {
+        return problem_with(argc, argv, 2, {{"--journal"}, {"--world"}, {"--epoch"}, {"--incarnation"}});
+    }
+    return std::nullopt;
+}
 
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     using namespace recovery;
     if (argc < 2) {
         print_usage();
         return 2;
     }
     const std::string command{argv[1]};
+    if (const auto refused = refuse_arguments(command, argc, argv); refused.has_value()) {
+        std::fprintf(stderr, "%s: %s\n", command.c_str(), refused->c_str());
+        return 2;
+    }
 
     if (command == "verify") {
         const std::string path = option(argc, argv, "--journal", "");
@@ -171,7 +194,7 @@ int main(int argc, char** argv) {
         }
         Journal journal;
         JournalOptions options;
-        options.createIfMissing = false;
+        options.readOnly = true;
         auto opened = journal.open(path, options, TimePoint{}, false, Duration{});
         if (!opened.has_value()) {
             std::fprintf(stderr, "refused: %s\n", opened.error().describe().c_str());
@@ -182,12 +205,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "refused: %s\n", records.error().describe().c_str());
             return 1;
         }
+        if (opened.value().tornTailBytes != 0) {
+            std::fprintf(stderr, "recoveryctl: %llu bytes behind the last committed record were not committed\n",
+                         static_cast<unsigned long long>(opened.value().tornTailBytes));
+        }
         const bool asJson = flag(argc, argv, "--json");
         for (const JournalRecord& record : records.value()) {
             if (asJson) {
-                std::fprintf(stdout, "{\"kind\":\"%s\",\"sequence\":%llu,\"payload\":\"%s\"}\n",
-                             std::string{to_string(record.kind)}.c_str(),
-                             static_cast<unsigned long long>(record.sequence), record.payload.c_str());
+                json::Object line;
+                line["kind"] = json::Value{std::string{to_string(record.kind)}};
+                line["payload"] = json::Value{record.payload};
+                line["sequence"] = json::Value{static_cast<unsigned long long>(record.sequence)};
+                const std::string text = json::encode(json::Value{std::move(line)});
+                std::fwrite(text.data(), 1, text.size(), stdout);
+                std::fputc('\n', stdout);
             } else {
                 std::fprintf(stdout, "%6llu %-20s %s\n", static_cast<unsigned long long>(record.sequence),
                              std::string{to_string(record.kind)}.c_str(), record.payload.c_str());
@@ -281,7 +312,7 @@ int main(int argc, char** argv) {
         }
         Journal journal;
         JournalOptions options;
-        options.createIfMissing = false;
+        options.readOnly = true;
         auto opened = journal.open(path, options, TimePoint{}, false, Duration{});
         if (!opened.has_value()) {
             std::fprintf(stderr, "refused: %s\n", opened.error().describe().c_str());
@@ -343,7 +374,12 @@ int main(int argc, char** argv) {
         std::uint64_t epochValue = durableEpoch + 1;
         const std::string epochText = option(argc, argv, "--epoch", "");
         if (!epochText.empty()) {
-            epochValue = std::strtoull(epochText.c_str(), nullptr, 10);
+            const auto requested = recovery_tools::number(epochText);
+            if (!requested.has_value()) {
+                std::fprintf(stderr, "snapshot: --epoch is not a number: %s\n", epochText.c_str());
+                return 2;
+            }
+            epochValue = *requested;
         }
         const std::string incarnation = option(argc, argv, "--incarnation", "recoveryctl-replay");
         auto report = engine.open(Epoch{epochValue}, incarnation);
@@ -368,3 +404,7 @@ int main(int argc, char** argv) {
     print_usage();
     return 2;
 }
+
+}  // namespace
+
+int main(int argc, char** argv) { return recovery_tools::run_tool(argc, argv, run); }

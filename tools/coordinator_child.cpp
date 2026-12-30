@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "arguments.hpp"
 #include "recovery/adapters/synthetic.hpp"
 #include "recovery/canonical.hpp"
 #include "recovery/engine.hpp"
@@ -223,14 +224,33 @@ private:
            point == "after-acknowledgement" || point == "after-verified-effect";
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     using namespace recovery;
+
+    const auto refused = recovery_tools::problem_with(
+        argc, argv, 1,
+        {{"--journal"}, {"--world"}, {"--mode"}, {"--epoch"}, {"--incarnation"}, {"--lose-response-after"},
+         {"--pause-at"}, {"--pause-marker"}, {"--crash-after"}, {"--crash-at-end", false}});
+    if (refused.has_value()) {
+        std::fprintf(stderr, "%s\n", refused->c_str());
+        return 2;
+    }
+    const auto epochNumber = recovery_tools::number(argument_value(argc, argv, "--epoch", "1"));
+    const auto loseAfter = recovery_tools::number(argument_value(argc, argv, "--lose-response-after", "0"));
+    const std::string crashText = argument_value(argc, argv, "--crash-after", "");
+    const auto crashNumber = recovery_tools::number(crashText.empty() ? "0" : crashText);
+    if (!epochNumber.has_value() || !loseAfter.has_value() || !crashNumber.has_value()) {
+        std::fprintf(stderr, "--epoch, --lose-response-after and --crash-after take a number\n");
+        return 2;
+    }
 
     const std::string journalPath = argument_value(argc, argv, "--journal", "");
     const std::string worldPath = argument_value(argc, argv, "--world", "");
     const std::string mode = argument_value(argc, argv, "--mode", "run");
+    if (mode != "run" && mode != "open") {
+        std::fprintf(stderr, "unknown --mode: %s\n", mode.c_str());
+        return 2;
+    }
     if (journalPath.empty()) {
         std::fprintf(stderr,
                      "usage: coordinator_child --journal <path> [--world <path>] [--mode <mode>]\n"
@@ -257,9 +277,7 @@ int main(int argc, char** argv) {
         return 3;
     }
     synthetic::Adapter::Options adapterOptions;
-    adapterOptions.lose_response_after =
-        static_cast<std::uint64_t>(std::strtoull(argument_value(argc, argv, "--lose-response-after", "0").c_str(),
-                                                 nullptr, 10));
+    adapterOptions.lose_response_after = *loseAfter;
     synthetic::Adapter adapter{world.value(), adapterOptions};
 
     Journal journal;
@@ -282,7 +300,7 @@ int main(int argc, char** argv) {
     options.max_attempts_per_step = 2;
     Engine engine{*durable, adapter, clock, options};
 
-    const std::uint64_t epochValue = std::strtoull(argument_value(argc, argv, "--epoch", "1").c_str(), nullptr, 10);
+    const std::uint64_t epochValue = *epochNumber;
     const std::string incarnation = argument_value(argc, argv, "--incarnation", "child");
     auto report = engine.open(Epoch{epochValue}, incarnation);
     if (!report.has_value()) {
@@ -434,7 +452,6 @@ int main(int argc, char** argv) {
     std::fprintf(stdout, "execution:%s\n", execution.value().to_text().c_str());
     std::fflush(stdout);
 
-    const int crashAfter = std::atoi(argument_value(argc, argv, "--crash-after", "-1").c_str());
     int tickIndex = 0;
     while (tickIndex < 32) {
         auto tick = engine.tick();
@@ -444,7 +461,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stdout, "tick:%d %s\n", tickIndex, tick.value().summary().c_str());
         std::fflush(stdout);
-        if (crashAfter >= 0 && tickIndex >= crashAfter) {
+        if (!crashText.empty() && static_cast<std::uint64_t>(tickIndex) >= *crashNumber) {
             crash_now("after-tick");
         }
         const auto view = engine.execution(execution.value());
@@ -509,3 +526,7 @@ int main(int argc, char** argv) {
     journal.close();
     return 0;
 }
+
+}  // namespace
+
+int main(int argc, char** argv) { return recovery_tools::run_tool(argc, argv, run); }

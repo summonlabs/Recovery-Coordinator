@@ -36,7 +36,8 @@ int run_all(const char* suiteName) {
     std::vector<std::string> failures;
 
     for (const TestCase& test : registry.cases()) {
-        if (!registry.filter().empty() && test.name.find(registry.filter()) == std::string::npos) {
+        if ((!registry.only().empty() && test.name != registry.only()) ||
+            (!registry.filter().empty() && test.name.find(registry.filter()) == std::string::npos)) {
             continue;
         }
         std::cout << "[ RUN  ] " << test.name << std::endl;
@@ -65,6 +66,8 @@ int main(int argc, char** argv) {
         const std::string argument{argv[i]};
         if (argument == "--filter" && i + 1 < argc) {
             ::rectest::Registry::instance().set_filter(argv[++i]);
+        } else if (argument == "--case" && i + 1 < argc) {
+            ::rectest::Registry::instance().set_only(argv[++i]);
         }
     }
     return ::rectest::run_all("recovery-tests");

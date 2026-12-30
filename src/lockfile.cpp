@@ -1,5 +1,8 @@
 #include "recovery/lockfile.hpp"
 
+#include <algorithm>
+#include <limits>
+
 #include "recovery/fileio.hpp"
 
 #include "fileio_internal.hpp"
@@ -58,7 +61,8 @@ Result<bool> LockFile::try_acquire(const std::string& path) {
 
 Result<bool> LockFile::acquire(const std::string& path, Duration budget, TimePoint now) {
     (void)now;
-    const NanoCount limit = fileio::monotonic_nanos() + budget.nanos();
+    const NanoCount start = fileio::monotonic_nanos();
+    const NanoCount limit = start + std::min(budget.nanos(), std::numeric_limits<NanoCount>::max() - start);
     bool reportedContention = false;
     while (true) {
         auto attempt = try_acquire(path);

@@ -8,7 +8,7 @@ namespace {
 constexpr char kHexDigits[] = "0123456789abcdef";
 
 void append_hex4(std::string& out, unsigned value) {
-    out.push_back('u');
+    out.append("\\u");
     out.push_back(kHexDigits[(value >> 12) & 0xfu]);
     out.push_back(kHexDigits[(value >> 8) & 0xfu]);
     out.push_back(kHexDigits[(value >> 4) & 0xfu]);

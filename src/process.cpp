@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -10,6 +11,8 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,36 +23,66 @@ namespace recovery {
 namespace process {
 namespace {
 
+#if defined(_WIN32)
+// The Windows command line is parsed by the child's C runtime. An argument that
+// is empty or contains a space or a quote is quoted. Backslashes are ordinary
+// characters except in front of a quote, the closing one included, where each
+// one and the quote itself are escaped.
 [[nodiscard]] std::string quote_argument(const std::string& value) {
-    // The Windows command line is parsed by the child's C runtime. An argument
-    // is quoted whenever it contains a space or a quote, and embedded quotes are
-    // escaped with a backslash.
-    if (value.find_first_of(" \t\"") == std::string::npos) {
+    if (!value.empty() && value.find_first_of(" \t\n\v\"") == std::string::npos) {
         return value;
     }
     std::string out = "\"";
+    std::size_t backslashes = 0;
     for (const char c : value) {
-        if (c == '"') {
-            out.push_back('\\');
+        if (c == '\\') {
+            ++backslashes;
+            continue;
         }
+        out.append(c == '"' ? backslashes * 2 + 1 : backslashes, '\\');
+        backslashes = 0;
         out.push_back(c);
     }
+    out.append(backslashes * 2, '\\');
     out.push_back('"');
     return out;
 }
+
+// Text is UTF-8 everywhere in this library, paths included.
+[[nodiscard]] std::wstring to_wide(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
+    return wide;
+}
+
+[[nodiscard]] std::string to_utf8(const std::wstring& wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int length =
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    std::string text(static_cast<std::size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), text.data(), length, nullptr, nullptr);
+    return text;
+}
+#endif
 
 }  // namespace
 
 std::string current_executable() {
 #if defined(_WIN32)
-    std::vector<char> buffer(MAX_PATH);
+    std::vector<wchar_t> buffer(MAX_PATH);
     while (true) {
-        const DWORD written = GetModuleFileNameA(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        const DWORD written = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
         if (written == 0) {
             return {};
         }
         if (written < buffer.size()) {
-            return std::string(buffer.data(), written);
+            return to_utf8(std::wstring(buffer.data(), written));
         }
         buffer.resize(buffer.size() * 2);
     }
@@ -159,10 +192,9 @@ Result_ Child::start(const SpawnOptions& options) {
         commandLine.push_back(' ');
         commandLine.append(quote_argument(argument));
     }
-    std::vector<char> mutableCommand(commandLine.begin(), commandLine.end());
-    mutableCommand.push_back('\0');
+    std::wstring mutableCommand = to_wide(commandLine);
 
-    STARTUPINFOA startup{};
+    STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -176,7 +208,7 @@ Result_ Child::start(const SpawnOptions& options) {
     HANDLE stderrHandle = INVALID_HANDLE_VALUE;
 
     if (!options.stdoutFile.empty()) {
-        stdoutHandle = CreateFileA(options.stdoutFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes,
+        stdoutHandle = CreateFileW(to_wide(options.stdoutFile).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes,
                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (stdoutHandle == INVALID_HANDLE_VALUE) {
             result.error = "the child's stdout file could not be created";
@@ -186,7 +218,7 @@ Result_ Child::start(const SpawnOptions& options) {
         startup.dwFlags |= STARTF_USESTDHANDLES;
     }
     if (!options.stderrFile.empty()) {
-        stderrHandle = CreateFileA(options.stderrFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes,
+        stderrHandle = CreateFileW(to_wide(options.stderrFile).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &attributes,
                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (stderrHandle == INVALID_HANDLE_VALUE) {
             if (stdoutHandle != INVALID_HANDLE_VALUE) {
@@ -200,9 +232,10 @@ Result_ Child::start(const SpawnOptions& options) {
     }
 
     PROCESS_INFORMATION information{};
-    const BOOL created = CreateProcessA(nullptr, mutableCommand.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                                        options.workingDirectory.empty() ? nullptr : options.workingDirectory.c_str(),
-                                        &startup, &information);
+    const std::wstring workingDirectory = to_wide(options.workingDirectory);
+    const BOOL created =
+        CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                       workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup, &information);
     if (stdoutHandle != INVALID_HANDLE_VALUE) {
         CloseHandle(stdoutHandle);
     }
@@ -338,9 +371,9 @@ bool Child::running() const noexcept {
     return WaitForSingleObject(static_cast<HANDLE>(process_), 0) == WAIT_TIMEOUT;
 #else
     const auto pid = static_cast<pid_t>(reinterpret_cast<std::intptr_t>(process_));
-    int status = 0;
-    const pid_t waited = ::waitpid(pid, &status, WNOHANG);
-    return waited == 0;
+    // Asked without reaping the child: its exit status belongs to wait().
+    siginfo_t state{};
+    return ::waitid(P_PID, static_cast<id_t>(pid), &state, WEXITED | WNOHANG | WNOWAIT) == 0 && state.si_pid == 0;
 #endif
 }
 

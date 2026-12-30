@@ -7,7 +7,6 @@
 namespace recovery {
 namespace {
 
-constexpr char kHexDigits[] = "0123456789abcdef";
 
 [[nodiscard]] int hex_value(char c) {
     if (c >= '0' && c <= '9') {

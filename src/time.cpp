@@ -167,6 +167,14 @@ std::optional<TimePoint> parse_rfc3339(std::string_view text) {
     if (days < 0) {
         return std::nullopt;
     }
+    std::int64_t civilYear = 0;
+    unsigned civilMonth = 0;
+    unsigned civilDay = 0;
+    civil_from_days(days, civilYear, civilMonth, civilDay);
+    if (civilMonth != month || civilDay != day) {
+        // The month has no such day.
+        return std::nullopt;
+    }
     const auto totalSeconds = static_cast<std::uint64_t>(days) * 86400ull +
                               static_cast<std::uint64_t>(hour) * 3600ull + static_cast<std::uint64_t>(minute) * 60ull +
                               static_cast<std::uint64_t>(second);

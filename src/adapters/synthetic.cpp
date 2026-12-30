@@ -16,7 +16,6 @@ constexpr const char* kParametersGeneration = "generation";
 constexpr const char* kParametersInstance = "instance";
 constexpr const char* kParametersKey = "key";
 constexpr const char* kParametersReport = "report";
-constexpr const char* kParametersText = "text";
 constexpr const char* kParametersValue = "value";
 
 [[nodiscard]] Result<json::Value> parse_object(std::string_view text, std::string_view what) {
@@ -365,7 +364,11 @@ void report_effect(AdapterResponse& response, const World& world, const AppliedE
 // the effect explicitly replaces the instance or the authority generation. The
 // coordinator accepted one authority reference for the life of the plan; the
 // recovery itself must not invalidate that acceptance.
-[[nodiscard]] Result<std::optional<AppliedEffect>> apply_world_effect(World& world, std::string_view effectText) {
+//
+// With apply unset the world is only read: the answer names the reading the
+// effect asked for and the reading the world holds now.
+[[nodiscard]] Result<std::optional<AppliedEffect>> apply_world_effect(World& world, std::string_view effectText,
+                                                                      bool apply = true) {
     auto fields = parse_object(effectText, "effect");
     if (!fields.has_value()) {
         return fields.error();
@@ -406,13 +409,16 @@ void report_effect(AdapterResponse& response, const World& world, const AppliedE
     // function that moves the AuthorityRef.
     const auto instanceText = string_member(object, kParametersInstance);
     const auto generationIt = object.object().find(kParametersGeneration);
-    if (instanceText.has_value()) {
+    if (apply && instanceText.has_value()) {
         world.set_authority_name(*domain, *instanceText);
     }
-    if (generationIt != object.object().end() && generationIt->second.kind() == json::Value::Kind::Unsigned) {
+    if (apply && generationIt != object.object().end() &&
+        generationIt->second.kind() == json::Value::Kind::Unsigned) {
         world.replace_authority(*domain, world.authority_name(*domain), generationIt->second.unsigned_value());
     }
-    world.set_reading(*domain, *keyText, reading);
+    if (apply) {
+        world.set_reading(*domain, *keyText, reading);
+    }
 
     AppliedEffect applied;
     applied.domain = *domain;
@@ -507,7 +513,7 @@ Result<AdapterResponse> Adapter::dispatch(const Request& request) {
     if (known && !options_.reapply) {
         const auto existing = world_->appliedOps_.find(request.idempotency_key());
         if (existing != world_->appliedOps_.end()) {
-            auto replayed = apply_world_effect(*world_, existing->second);
+            auto replayed = apply_world_effect(*world_, existing->second, false);
             if (replayed.has_value()) {
                 appliedEffect = replayed.value();
             }
@@ -563,7 +569,7 @@ Result<AdapterResponse> Adapter::inspect(const Request& request) {
     }
 
     AdapterResponse response = AdapterResponse::completed("already applied");
-    auto applied = apply_world_effect(*world_, known->second);
+    auto applied = apply_world_effect(*world_, known->second, false);
     if (applied.has_value() && applied.value().has_value()) {
         // Reconciliation answers with the same pair a dispatch answers with: the
         // current observation, and the authority's assessment of it. This is

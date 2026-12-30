@@ -11,25 +11,16 @@ namespace recovery {
 namespace {
 
 namespace key {
-constexpr const char* kActor = "actor";
-constexpr const char* kAt = "at";
 constexpr const char* kAttempt = "attempt";
-constexpr const char* kAttempts = "attempts";
 constexpr const char* kAuthority = "authority";
 constexpr const char* kBinding = "binding";
-constexpr const char* kBindings = "bindings";
 constexpr const char* kCompensable = "compensable";
-constexpr const char* kCompensated = "compensated";
-constexpr const char* kCompensation = "compensation";
-constexpr const char* kCompensationAttempts = "compensation_attempts";
 constexpr const char* kCompensationRequired = "compensation_required";
 constexpr const char* kCreatedAt = "created_at";
 constexpr const char* kDeadline = "deadline";
 constexpr const char* kDependencies = "dependencies";
-constexpr const char* kDetail = "detail";
 constexpr const char* kDigest = "digest";
 constexpr const char* kDomain = "domain";
-constexpr const char* kDomains = "domains";
 constexpr const char* kEvidenceDomains = "evidence_domains";
 constexpr const char* kExpected = "expected";
 constexpr const char* kFreshness = "freshness";
@@ -58,7 +49,6 @@ constexpr const char* kStatus = "status";
 constexpr const char* kStep = "step";
 constexpr const char* kSteps = "steps";
 constexpr const char* kStrategy = "strategy";
-constexpr const char* kValue = "value";
 }  // namespace key
 
 [[nodiscard]] json::Array string_array(const std::vector<std::string>& values) {

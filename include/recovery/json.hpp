@@ -31,13 +31,15 @@ namespace json {
 // insignificant whitespace, and \\u escapes only for C0 control characters.
 // Two Json values that differ in any structural way always encode to different
 // byte strings.
+enum class ValueKind { Null, Boolean, Signed, Unsigned, String, Array, Object };
+
 class Value;
 using Array = std::vector<Value>;
 using Object = std::map<std::string, Value>;
 
 class Value {
 public:
-    enum class Kind { Null, Boolean, Signed, Unsigned, String, Array, Object };
+    using Kind = ValueKind;
 
     Value() = default;
     Value(std::nullptr_t) {}

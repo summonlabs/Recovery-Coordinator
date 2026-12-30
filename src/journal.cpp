@@ -29,23 +29,6 @@ constexpr std::size_t kChecksumOffset = 40;
 // version(2) + kind(2) + payloadLength(4) + uuid(16).
 constexpr std::size_t kSequenceOffset = 32;
 
-void put_u16(std::vector<std::uint8_t>& out, std::uint16_t value) {
-    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
-    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
-}
-
-void put_u32(std::vector<std::uint8_t>& out, std::uint32_t value) {
-    for (int i = 0; i < 4; ++i) {
-        out.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xffu));
-    }
-}
-
-void put_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
-    for (int i = 0; i < 8; ++i) {
-        out.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xffu));
-    }
-}
-
 void write_u16(std::vector<std::uint8_t>& out, std::size_t offset, std::uint16_t value) {
     out[offset] = static_cast<std::uint8_t>(value & 0xffu);
     out[offset + 1] = static_cast<std::uint8_t>((value >> 8) & 0xffu);
@@ -209,6 +192,8 @@ std::optional<RecordKind> record_kind_from_string(std::string_view text) {
 struct Journal::Impl {
     JournalOptions options{};
     std::string path{};
+    // Where the file is, whatever becomes of the working directory.
+    std::string file{};
     std::string lockPath{};
     std::array<std::uint8_t, 16> uuid{};
     TimePoint createdAt{};
@@ -216,6 +201,8 @@ struct Journal::Impl {
     std::uint64_t lastSequence{0};
     std::uint64_t recordCount{0};
     Digest lastChain{};
+    // One past the last committed record at open. Read-only journals end here.
+    std::uint64_t committedEnd{0};
     LockFile lock{};
     fileio::AppendHandle append{};
     bool open{false};
@@ -243,24 +230,29 @@ Result<JournalOpenInfo> Journal::open(const std::string& path, const JournalOpti
         return errors::invalid_argument("journal.path", "journal path is empty");
     }
 
-    auto directory = fileio::ensure_parent_directory(path);
-    if (!directory.has_value()) {
-        return directory.error();
+    if (!options.readOnly) {
+        auto directory = fileio::ensure_parent_directory(path);
+        if (!directory.has_value()) {
+            return directory.error();
+        }
     }
 
     auto impl = std::make_unique<Impl>();
     impl->options = options;
     impl->path = path;
+    impl->file = fileio::absolute_path(path);
     impl->lockPath = path + ".lock";
 
-    auto lockResult = waitForLock ? impl->lock.acquire(impl->lockPath, lockBudget, now)
-                                  : impl->lock.try_acquire(impl->lockPath);
-    if (!lockResult.has_value()) {
-        return lockResult.error();
+    if (!options.readOnly) {
+        auto lockResult = waitForLock ? impl->lock.acquire(impl->lockPath, lockBudget, now)
+                                      : impl->lock.try_acquire(impl->lockPath);
+        if (!lockResult.has_value()) {
+            return lockResult.error();
+        }
     }
 
     const std::string stagingPath = path + ".staging";
-    if (fileio::exists(stagingPath)) {
+    if (!options.readOnly && fileio::exists(stagingPath)) {
         if (!options.removeStagingResidue) {
             return errors::corrupt_state("journal.staging_present",
                                          "a staging file is present; the previous publish did not complete");
@@ -273,7 +265,7 @@ Result<JournalOpenInfo> Journal::open(const std::string& path, const JournalOpti
 
     std::vector<std::uint8_t> bytes;
     if (!fileio::exists(path)) {
-        if (!options.createIfMissing) {
+        if (!options.createIfMissing || options.readOnly) {
             return errors::not_found("journal.missing", "the journal does not exist and creation was not requested");
         }
         // Deterministic identity: the journal identity is derived from the fully
@@ -466,6 +458,13 @@ Result<JournalOpenInfo> Journal::open(const std::string& path, const JournalOpti
                                              "damage was found before committed records; the journal is refused");
             }
         }
+        info.tornTailBytes = static_cast<std::uint64_t>(bytes.size() - validEnd);
+        if (options.readOnly) {
+            impl->committedEnd = validEnd;
+            impl->open = true;
+            impl_ = std::move(impl);
+            return info;
+        }
         if (!options.truncateTornTail) {
             return errors::corrupt_state("journal.torn_tail",
                                          "a torn tail was found and truncation was not permitted");
@@ -475,7 +474,13 @@ Result<JournalOpenInfo> Journal::open(const std::string& path, const JournalOpti
             return truncated.error();
         }
         info.tornTailRepaired = true;
-        info.tornTailBytes = static_cast<std::uint64_t>(bytes.size() - validEnd);
+    }
+
+    impl->committedEnd = validEnd;
+    if (options.readOnly) {
+        impl->open = true;
+        impl_ = std::move(impl);
+        return info;
     }
 
     if (options.verifySize && fileio::file_size(path).value_or(validEnd) != validEnd) {
@@ -504,6 +509,9 @@ Result<JournalOpenInfo> Journal::open(const std::string& path, const JournalOpti
 Result<Digest> Journal::append(RecordKind kind, std::string_view payload) {
     if (impl_ == nullptr || !impl_->open) {
         return errors::precondition_failed("journal.closed", "the journal is not open");
+    }
+    if (impl_->options.readOnly) {
+        return errors::precondition_failed("journal.read_only", "the journal was opened for reading only");
     }
     if (payload.size() > impl_->options.maxRecordBytes) {
         return errors::limit_exceeded("journal.payload", "the record payload exceeds the configured limit");
@@ -617,9 +625,12 @@ Result<std::vector<JournalRecord>> Journal::read_all() const {
     if (impl_ == nullptr) {
         return errors::precondition_failed("journal.closed", "the journal is not open");
     }
-    auto bytes = fileio::read_file(impl_->path, impl_->options.maxJournalBytes);
+    auto bytes = fileio::read_file(impl_->file, impl_->options.maxJournalBytes);
     if (!bytes.has_value()) {
         return bytes.error();
+    }
+    if (impl_->options.readOnly && bytes.value().size() > impl_->committedEnd) {
+        bytes.value().resize(static_cast<std::size_t>(impl_->committedEnd));
     }
     std::vector<JournalRecord> records;
     records.reserve(static_cast<std::size_t>(impl_->recordCount));
@@ -676,9 +687,12 @@ Result<std::vector<JournalRecord>> Journal::read_all_unverified() const {
     if (impl_ == nullptr) {
         return errors::precondition_failed("journal.closed", "the journal is not open");
     }
-    auto bytes = fileio::read_file(impl_->path, impl_->options.maxJournalBytes);
+    auto bytes = fileio::read_file(impl_->file, impl_->options.maxJournalBytes);
     if (!bytes.has_value()) {
         return bytes.error();
+    }
+    if (impl_->options.readOnly && bytes.value().size() > impl_->committedEnd) {
+        bytes.value().resize(static_cast<std::size_t>(impl_->committedEnd));
     }
     std::vector<JournalRecord> records;
     const std::size_t end = walk_records(bytes.value(), records);

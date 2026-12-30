@@ -192,6 +192,7 @@ First-party warnings are errors. A build that emits one is not a passing build.
 ```powershell
 build/release/tests/recovery_tests.exe                    # everything
 build/release/tests/recovery_tests.exe --filter journal   # by name fragment
+build/release/tests/recovery_tests.exe --case <name>      # one test by its exact name
 ctest --test-dir build/release --output-on-failure
 ```
 
@@ -209,15 +210,20 @@ required to finish on its own.
 | `suite_attempt_lifecycle` | 6 | refusal retried to budget then `Refused`, unreachable adapter leaves an ambiguous attempt, indeterminate is never success, a proven absence re-dispatches only under the policy that permits it, and two fail-closed claim tests |
 | `suite_gates` | 6 | each of the four blocking conditions with its exact reason, the passing control case, and a missing authority |
 | `suite_compensation` | 3 | compensation walk to `Compensated`, point of no return to `Abandoned`, bounded rounds |
-| `suite_journal` | 8 | round trip, reopen identity, torn tail truncated and reported, torn tail refused when disallowed, interior corruption refused whole, wrong checksum, header checksum, single-writer lock |
+| `suite_journal` | 10 | round trip, reopen identity, torn tail truncated and reported, torn tail refused when disallowed, interior corruption refused whole, wrong checksum, header checksum, single-writer lock |
 | `suite_adversarial` | 21 | malformed journals (bad magic, wrong version, truncated header, bad header CRC, oversize payload, missing trailer, wrong checksum, wrong chain, sequence gaps, splices from another journal) and malformed JSON |
 | `suite_property` | 3 | randomized plans and schedules compared against an independent reference model |
-| `suite_multiprocess` | 6 | real child processes killed at four points, lock contention and release by death, no duplicate application, no automatic reissue of an ambiguous request, restart liveness |
+| `suite_multiprocess` | 7 | real child processes killed at four points, lock contention and release by death, no duplicate application, no automatic reissue of an ambiguous request, restart liveness |
 | `suite_end_to_end` | 3 | a four-step staged plan reaching `Complete`, evidence under a superseded authority never verifying, a completed claim without evidence never verifying |
 | `suite_engine_replay` | 1 | an engine reconstructs its full state from a journal it wrote |
+| `test_process` | 2 | a child process runs, and its exit status is read |
+| `contract/test_contract_engine` | 19 | re-entrant and throwing adapters, compensation with requests in flight, points of no return learned late, idle ticks that record nothing, budgets, deadlines, freshness bounds, the worker |
+| `contract/test_contract_restart` | 11 | a successor finishes from every record at which the process may have died, retried steps, identities, drafts, points of no return and compensation rounds across a restart, odd text |
+| `contract/test_contract_store` | 7 | names outside the code page, a changed working directory, failed publications, lock budgets, calendar days, child arguments, questions that change nothing |
+| `contract/test_contract_tool` | 6 | reading without writing, reading beside a live coordinator, canonical JSON, refused arguments, lost output (Windows) |
 
-Measured on the release commit: **100 tests, 0 failures**, and `ctest` reports
-`100% tests passed, 0 tests failed out of 1`.
+Measured on the release commit: **143 tests, 0 failures**, and `ctest` reports
+`100% tests passed, 0 tests failed out of 5`.
 
 ## Inspect, validate, run
 

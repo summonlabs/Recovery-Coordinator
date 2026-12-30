@@ -48,10 +48,6 @@ constexpr std::uint32_t kCrc32cPolynomial = 0x82f63b78u;
     return table;
 }
 
-[[nodiscard]] std::string system_message(const std::error_code& code) {
-    return code.message();
-}
-
 // One conversion point between UTF-8 coordinator text and the host path type.
 // On Windows the coordinator's UTF-8 bytes are widened by the standard
 // filesystem library; on POSIX the bytes are already the path bytes.
@@ -200,19 +196,13 @@ Result<bool> publish_atomically(const std::string& path, const std::vector<std::
     std::filesystem::rename(to_path(staging),
                             to_path(path), code);
     if (code) {
-        // A rename onto an existing file is not portable; fall back to a
-        // remove-then-rename, accepting that a crash in this window leaves the
-        // destination missing rather than partial. A missing journal is
-        // detected on open; a partial one is refused.
-        std::error_code removeCode;
-        std::filesystem::remove(to_path(path), removeCode);
-        std::error_code retryCode;
-        std::filesystem::rename(to_path(staging),
-                                to_path(path), retryCode);
-        if (retryCode) {
-            return errors::persistence("fileio.publish", "staged file could not be published: " + retryCode.message());
-        }
+        // The destination stays as it is. Removing it to make room would leave
+        // nothing at all when the second attempt fails as well.
+        std::error_code ignored;
+        std::filesystem::remove(to_path(staging), ignored);
+        return errors::persistence("fileio.publish", "staged file could not be published: " + code.message());
     }
+
     auto published = flush_path(path);
     if (!published.has_value()) {
         return published.error();
@@ -286,7 +276,10 @@ std::string absolute_path(const std::string& path) {
     if (code) {
         return path;
     }
-    return abs.lexically_normal().string();
+    // Path text is UTF-8 on every host. The narrow encoding of the host cannot
+    // carry every name, and the conversion to it throws.
+    const std::u8string text = abs.lexically_normal().u8string();
+    return std::string(text.begin(), text.end());
 }
 
 std::uint64_t monotonic_nanos() noexcept {
@@ -466,6 +459,7 @@ Result<bool> AppendHandle::open(const std::string& path, bool readWrite) {
     size_ = static_cast<std::uint64_t>(size.QuadPart);
     return true;
 #else
+    (void)readWrite;
     const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (descriptor < 0) {
         return errors::persistence("fileio.open_append", "journal file could not be opened for appending");

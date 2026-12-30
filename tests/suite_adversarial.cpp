@@ -94,10 +94,6 @@ struct JournalImage {
     std::size_t stride{0};
 };
 
-[[nodiscard]] std::uint16_t peek_u16(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
-    return static_cast<std::uint16_t>(bytes[offset] | (static_cast<std::uint16_t>(bytes[offset + 1]) << 8));
-}
-
 [[nodiscard]] std::uint32_t peek_u32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
     std::uint32_t value = 0;
     for (std::size_t i = 0; i < 4; ++i) {

@@ -138,7 +138,7 @@ struct TickReport {
 //
 //   * One state mutex protects all coordinator state. It is never held while
 //     waiting on a condition variable, joining a thread, or sleeping. Every
-//     acquisition is a plain lock_guard on that one mutex, so there is exactly
+//     public entry point acquires that one mutex, so there is exactly
 //     one lock order in the process and lock inversion is impossible by
 //     construction rather than by convention.
 //   * Adapters are called only while the state mutex is held, and adapter code

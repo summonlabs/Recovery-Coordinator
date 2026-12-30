@@ -5,13 +5,16 @@
 // types live here so that the decision logic, the durable codec and the tests
 // all reason about the same definitions.
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "recovery/authority.hpp"
@@ -27,6 +30,9 @@ struct StepRuntime {
     std::uint32_t attempts{0};
     std::uint32_t compensationAttempts{0};
     bool compensated{false};
+    // The attempt whose record follows the last record of this step. Only replay
+    // sets it: a process that died between the two left the step behind.
+    std::optional<AttemptId> trailing{};
     // Values observed at the instant the effect was verified. They are the
     // evidence the verification is bound to; nothing else may be substituted.
     AuthorityRef authority{};
@@ -85,15 +91,21 @@ struct Engine::Impl {
     std::set<PlanId> supersededPlans{};
     std::map<ExecutionId, ExecState> executions{};
     std::map<AttemptId, Attempt> attempts{};
-    // Attempt numbers are per step, so the index is keyed by (step, attempt
-    // number). Keying by attempt number alone made every step's first attempt
-    // overwrite the previous step's, which hid attempts from the execution view
-    // and from reconciliation.
-    std::map<ExecutionId, std::map<std::pair<StepId, std::uint32_t>, AttemptId>> attemptIndex{};
+    // Attempt numbers are per step and per direction, so the index is keyed by
+    // (step, kind, attempt number). A key that leaves one of them out makes one
+    // attempt overwrite another, which hides it from the execution view and from
+    // reconciliation.
+    std::map<ExecutionId, std::map<std::tuple<StepId, AttemptKind, std::uint32_t>, AttemptId>> attemptIndex{};
     std::vector<AttemptId> dispatchOrder{};
     std::uint64_t requestCounter{0};
     // Re-entrancy guard for the public API. Set while adapter code runs.
     bool adapterActive{false};
+    // The thread that runs adapter code. A call that arrives on it cannot wait
+    // for the state mutex, because that same thread holds it.
+    std::atomic<std::thread::id> adapterThread{};
+    // Counts finished stops, so that a second caller of stop_worker() can wait
+    // for the stop the first one began.
+    std::uint64_t workerStops{0};
 };
 
 // The engine's only sanctioned way to move an attempt forward. Declaring the
@@ -132,11 +144,20 @@ struct AttemptMutation {
     // exactly what was compared.
     static void record_assessment(Attempt& attempt, EffectStatus effect, Digest observed, Digest expectation,
                                   AuthorityRef authority, EvidenceId evidence, std::string detail, TimePoint at) {
+        const EffectStatus status = effect == EffectStatus::NotAssessed ? EffectStatus::Unverifiable : effect;
+        if (attempt.observation_.present && attempt.observation_.evidence == evidence &&
+            attempt.assessment_.status == status && attempt.assessment_.observed == observed &&
+            attempt.assessment_.expectation == expectation && attempt.assessment_.authority == authority &&
+            attempt.assessment_.detail == detail) {
+            // The same answer again: the assessment keeps the instant at which it
+            // was formed.
+            return;
+        }
         attempt.observation_.present = true;
         attempt.observation_.origin = AttestationOrigin::DispatchResponse;
         attempt.observation_.evidence = evidence;
         attempt.observation_.at = at;
-        attempt.assessment_.status = effect == EffectStatus::NotAssessed ? EffectStatus::Unverifiable : effect;
+        attempt.assessment_.status = status;
         attempt.assessment_.observed = observed;
         attempt.assessment_.expectation = expectation;
         attempt.assessment_.authority = std::move(authority);

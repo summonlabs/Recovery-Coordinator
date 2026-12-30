@@ -92,6 +92,11 @@ struct JournalOptions {
     bool verifySize{true};
     std::uint64_t maxJournalBytes{1ull << 32};
     std::uint64_t maxRecordBytes{1ull << 24};
+    // Reads the committed records and changes nothing: no lock is taken, nothing
+    // is created, repaired or removed, and appends are refused. A torn tail is
+    // left in place and reported through tornTailBytes alone. A journal that a
+    // live coordinator holds can be read this way.
+    bool readOnly{false};
 };
 
 class Journal {

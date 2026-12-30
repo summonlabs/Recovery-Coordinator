@@ -73,12 +73,15 @@ name, a process identifier, or a hash table iteration order.
 
 There is exactly one mutex in the engine. It protects all coordinator state.
 
-* Every public engine entry point takes that one mutex with a plain
-  `std::lock_guard`. There is one lock order in the process, so lock inversion
-  is impossible by construction rather than by convention.
+* Every public engine entry point takes that one mutex. There is one lock order
+  in the process, so lock inversion is impossible by construction rather than by
+  convention.
 * Adapters are called only while the mutex is held. Adapter code must not call
-  back into the engine; the engine enforces that with an `adapterActive` flag
-  and refuses a re-entrant call with `engine.reentrant` instead of deadlocking.
+  back into the engine; the engine remembers which thread runs the adapter and
+  refuses a call that arrives on it with `engine.reentrant` instead of
+  deadlocking. A call that has no error to return (`shutdown()`, the worker
+  controls) does nothing there. An adapter that throws is treated as a transport
+  failure: the attempt stays ambiguous and is asked about.
 * The worker thread runs the same `tick()` entry point a caller may run, so
   there is no second code path to audit.
 * `shutdown()` signals the worker and joins it *without* holding the mutex, so
@@ -206,6 +209,10 @@ accepted authority, when the view is older than `max_age`, when a required
 reading is absent, or when an expected value does not match. A gate that cannot
 be evaluated is not satisfied.
 
+The same holds for the freshness bounds a plan names per domain, and for
+`Options::default_freshness` where a plan names none: no forward step is
+requested while the evidence of a domain is older than its bound.
+
 A zero `Duration` in a freshness bound means **no bound was named**, not "the
 evidence must have been taken at exactly this instant". The same convention
 applies to `observation_budget`. A bound of zero that instead meant "infinitely
@@ -278,13 +285,24 @@ It is refused when a verified request had `point_of_no_return` set. In that
 case the execution can only be abandoned, and it is recorded as `Abandoned`,
 never as `Complete`.
 
-The number of compensation rounds per execution is bounded.
+The number of compensation rounds per execution is bounded, and so is the
+number of attempts per step. A walk ends as `Compensated` only when no verified
+step is left and no request is in flight in either direction; forward requests
+are never sent again once it has begun. A verified step the plan declares no way
+back for becomes `Uncompensable`, or `Compensated` when it made no request. A
+walk that cannot end stays `Compensating` and states the reason: a step whose
+predecessor was not compensated, a request whose outcome could not be verified,
+or a point of no return that was only learned after the walk began.
 
 ### 7.6 Completion proof
 
 An execution reaches `Complete` only when every step is `Verified`. There is no
 "mostly complete", no partial success, and no completion inferred from the
 absence of failures.
+
+A step carries at most one request and one compensation request. A plan with a
+step that declares more is refused when it is proposed, because the step would
+count as verified after the first of them.
 
 ## 8. Synthetic adjacent authorities
 

@@ -1,5 +1,7 @@
 #include "recovery/epoch.hpp"
 
+#include "recovery/json.hpp"
+
 namespace recovery {
 
 AuthorityRef::AuthorityRef(std::string authority, std::string instance, std::uint64_t generation, Digest digest)
@@ -31,79 +33,33 @@ Digest AuthorityRef::structural_digest() const {
 }
 
 std::optional<AuthorityRef> AuthorityRef::from_canonical(std::string_view text) {
-    // The canonical form is deliberately parseable without a general JSON
-    // dependency: the field order is fixed and each field has a strict shape.
-    static constexpr std::string_view kPrefix = "{\"authority\":";
-    if (text.size() < kPrefix.size() || text.substr(0, kPrefix.size()) != kPrefix) {
+    // Read by the same strict decoder every record goes through, so that a name
+    // may carry whatever canonical() can write. What the reference renders to has
+    // to be the text itself: no other spelling is canonical.
+    json::Decoder decoder(text);
+    const auto value = decoder.decode();
+    if (!value.has_value() || value.value().kind() != json::Value::Kind::Object) {
         return std::nullopt;
     }
-    std::size_t pos = kPrefix.size();
-    if (pos >= text.size() || text[pos] != '"') {
+    const json::Object& members = value.value().object();
+    const auto authority = members.find("authority");
+    const auto digestText = members.find("digest");
+    const auto generation = members.find("generation");
+    const auto instance = members.find("instance");
+    if (authority == members.end() || digestText == members.end() || generation == members.end() ||
+        instance == members.end()) {
         return std::nullopt;
     }
-    ++pos;
-    std::string authority;
-    while (pos < text.size() && text[pos] != '"') {
-        if (text[pos] == '\\') {
-            return std::nullopt;
-        }
-        authority.push_back(text[pos]);
-        ++pos;
-    }
-    if (pos + 1 >= text.size() || text[pos] != '"') {
-        return std::nullopt;
-    }
-    ++pos;
-    static constexpr std::string_view kDigestKey = ",\"digest\":\"";
-    if (text.substr(pos, kDigestKey.size()) != kDigestKey) {
-        return std::nullopt;
-    }
-    pos += kDigestKey.size();
-    if (pos + Digest::kBytes * 2 + 1 > text.size() || text[pos + Digest::kBytes * 2] != '"') {
-        return std::nullopt;
-    }
-    const auto digest = Digest::parse(text.substr(pos, Digest::kBytes * 2));
+    const auto digest = Digest::parse(digestText->second.string());
     if (!digest.has_value()) {
         return std::nullopt;
     }
-    pos += Digest::kBytes * 2 + 1;
-    static constexpr std::string_view kGenerationKey = ",\"generation\":";
-    if (text.substr(pos, kGenerationKey.size()) != kGenerationKey) {
+    AuthorityRef reference{authority->second.string(), instance->second.string(), generation->second.unsigned_value(),
+                           *digest};
+    if (reference.canonical() != text) {
         return std::nullopt;
     }
-    pos += kGenerationKey.size();
-    const std::size_t genStart = pos;
-    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
-        ++pos;
-    }
-    if (pos == genStart || (pos - genStart > 1 && text[genStart] == '0')) {
-        return std::nullopt;
-    }
-    std::uint64_t generation = 0;
-    for (std::size_t i = genStart; i < pos; ++i) {
-        const auto digit = static_cast<std::uint64_t>(text[i] - '0');
-        if (generation > (0xffffffffffffffffull - digit) / 10ull) {
-            return std::nullopt;
-        }
-        generation = generation * 10ull + digit;
-    }
-    static constexpr std::string_view kInstanceKey = ",\"instance\":\"";
-    if (text.substr(pos, kInstanceKey.size()) != kInstanceKey) {
-        return std::nullopt;
-    }
-    pos += kInstanceKey.size();
-    std::string instance;
-    while (pos < text.size() && text[pos] != '"') {
-        if (text[pos] == '\\') {
-            return std::nullopt;
-        }
-        instance.push_back(text[pos]);
-        ++pos;
-    }
-    if (pos + 2 != text.size() || text[pos] != '"' || text[pos + 1] != '}') {
-        return std::nullopt;
-    }
-    return AuthorityRef{std::move(authority), std::move(instance), generation, *digest};
+    return reference;
 }
 
 bool operator<(const AuthorityRef& lhs, const AuthorityRef& rhs) noexcept {

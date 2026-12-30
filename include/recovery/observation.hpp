@@ -167,7 +167,13 @@ public:
     // Applies one observation. An observation whose id was already accepted
     // with the same digest is an idempotent replay and does not move the view.
     // An observation with the same id and a different digest is refused.
+    //
+    // Presenting evidence again after a fence re-establishes the view when the
+    // evidence is what the view says.
     [[nodiscard]] ObservationAcceptance accept(const Observation& observation);
+
+    // What accept() would answer, without applying anything.
+    [[nodiscard]] ObservationAcceptance check(const Observation& observation) const;
 
     [[nodiscard]] const EvidenceView& view(Domain domain) const;
     [[nodiscard]] std::size_t observation_count(Domain domain) const;
